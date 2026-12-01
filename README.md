@@ -34,7 +34,7 @@ Pre-alpha. There is nothing to use day to day yet. The plan has phases 0 to 11 p
 
 Left in Phase 2: PDF headings (which wait on ADR 0015, below). The phase is done when a search over the owner's own sample set finds the right documents and pages.
 
-**Built ahead of its phase:** pause, resume and retry of background processing, an image viewer for PNG and JPEG (without text until OCR), `vault.ps1` `check`, `backup`, `restore` and `export`, and `python -m vault.eval`, which scores keyword search on the public evaluation set.
+**Built ahead of its phase:** pause, resume and retry of background processing, an image viewer for PNG and JPEG (without text until OCR), `vault.ps1` `check`, `backup`, `restore` and `export`, `python -m vault.eval`, which scores keyword search on the public evaluation set, and the Ask the Vault service of Phase 5 (`vault.answers.ask`, no route or screen yet), which answers a question from keyword retrieval with validated citations, the egress gate and a usage row per call, so far only with the offline fake provider.
 
 **API keys (Phase 5 groundwork).** `vault.ai.keys` stores, reads and deletes one API key per cloud provider in Windows Credential Manager, and nothing calls it yet. Next: entering a key on the Settings page and in `vault.ps1 configure` (showing only "key set, ends in ..."), the development override, and the Anthropic and OpenAI adapters that read the key at call time.
 
