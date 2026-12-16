@@ -10,6 +10,11 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { path: "/import", label: "Import", description: "Upload files into the vault." },
   { path: "/search", label: "Search", description: "Find passages by keyword and meaning." },
   { path: "/ask", label: "Ask", description: "Ask questions and get cited answers." },
+  {
+    path: "/usage",
+    label: "Usage",
+    description: "The AI calls, tokens and estimated cost by month.",
+  },
   { path: "/settings", label: "Settings", description: "Configure the vault and AI providers." },
 ];
 

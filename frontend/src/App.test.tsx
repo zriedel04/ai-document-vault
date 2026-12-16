@@ -21,9 +21,11 @@ describe("navigation", () => {
     expect(screen.getByRole("link", { name: "Dashboard" })).toHaveAttribute("aria-current", "page");
   });
 
-  // The dashboard, documents, import and search pages are built; the others are placeholders.
+  // The dashboard, documents, import, search and usage pages are built; the others are placeholders.
   it.each(
-    NAV_ITEMS.filter((item) => !["/", "/documents", "/import", "/search"].includes(item.path)),
+    NAV_ITEMS.filter(
+      (item) => !["/", "/documents", "/import", "/search", "/usage"].includes(item.path),
+    ),
   )("opens the $label placeholder", async ({ label, path, description }) => {
     await renderApp();
     await userEvent.click(screen.getByRole("link", { name: label }));
