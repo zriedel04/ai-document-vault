@@ -1,5 +1,6 @@
 """Ask the Vault as one call: question in, validated cited answer out (plan sections 8 to 11,
-ADRs 0009, 0010 and 0011). No HTTP route and no screen yet; :func:`ask` is what they will call.
+ADRs 0009, 0010 and 0011). ``POST /api/ask`` (:mod:`vault.api.ask`) calls :func:`ask`; there is
+no screen yet.
 
 The steps, each one a module that already exists:
 

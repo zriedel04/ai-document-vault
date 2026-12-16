@@ -1,6 +1,581 @@
 {
   "components": {
     "schemas": {
+      "AnsweringEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/AskAnswering"
+          },
+          "event": {
+            "const": "answering",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "title": "AnsweringEvent",
+        "type": "object"
+      },
+      "AskAnswer": {
+        "description": "The validated answer. ``outcome`` ``no_passages`` or ``all_withheld`` means no model was\ncalled: no segment, no source, no prompt and no usage row.",
+        "properties": {
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/AskFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          },
+          "insufficient_evidence": {
+            "title": "Insufficient Evidence",
+            "type": "boolean"
+          },
+          "ledger_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ledger Id"
+          },
+          "missing": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Missing"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "answered",
+              "no_passages",
+              "all_withheld"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "prompt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Id"
+          },
+          "provider": {
+            "enum": [
+              "anthropic",
+              "openai",
+              "fake"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
+          "segments": {
+            "items": {
+              "$ref": "#/components/schemas/AskSegment"
+            },
+            "title": "Segments",
+            "type": "array"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/AskSource"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "sources_found": {
+            "title": "Sources Found",
+            "type": "integer"
+          },
+          "sources_withheld": {
+            "title": "Sources Withheld",
+            "type": "integer"
+          },
+          "task": {
+            "enum": [
+              "answer",
+              "answer_deep"
+            ],
+            "title": "Task",
+            "type": "string"
+          },
+          "withheld": {
+            "items": {
+              "$ref": "#/components/schemas/AskWithheld"
+            },
+            "title": "Withheld",
+            "type": "array"
+          }
+        },
+        "required": [
+          "outcome",
+          "task",
+          "provider",
+          "model",
+          "prompt_id",
+          "insufficient_evidence",
+          "missing",
+          "segments",
+          "findings",
+          "sources",
+          "sources_found",
+          "sources_withheld",
+          "withheld",
+          "ledger_id"
+        ],
+        "title": "AskAnswer",
+        "type": "object"
+      },
+      "AskAnswering": {
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "enum": [
+              "anthropic",
+              "openai",
+              "fake"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
+          "sources": {
+            "title": "Sources",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "provider",
+          "model",
+          "sources"
+        ],
+        "title": "AskAnswering",
+        "type": "object"
+      },
+      "AskCitation": {
+        "description": "A label of a kept segment as the server resolved it (plan section 11).",
+        "properties": {
+          "chunk_id": {
+            "title": "Chunk Id",
+            "type": "integer"
+          },
+          "chunk_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Chunk Ids",
+            "type": "array"
+          },
+          "document_id": {
+            "title": "Document Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "page_end": {
+            "title": "Page End",
+            "type": "integer"
+          },
+          "page_start": {
+            "title": "Page Start",
+            "type": "integer"
+          },
+          "quote_end": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quote End"
+          },
+          "quote_start": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quote Start"
+          },
+          "verified": {
+            "title": "Verified",
+            "type": "boolean"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "document_id",
+          "version_id",
+          "chunk_id",
+          "chunk_ids",
+          "page_start",
+          "page_end",
+          "verified",
+          "quote_start",
+          "quote_end"
+        ],
+        "title": "AskCitation",
+        "type": "object"
+      },
+      "AskError": {
+        "description": "Why the question was not answered: a fixed code and its fixed text, nothing from the\nquestion or the vault.",
+        "properties": {
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AskFailure"
+              },
+              {
+                "const": "internal_error",
+                "type": "string"
+              }
+            ],
+            "title": "Failure"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retryable": {
+            "title": "Retryable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "failure",
+          "kind",
+          "message",
+          "retryable"
+        ],
+        "title": "AskError",
+        "type": "object"
+      },
+      "AskEvent": {
+        "description": "One Server-Sent Event of ``POST /api/ask``: sent as ``event: <event>`` and one ``data:``\nline holding ``data`` as JSON.",
+        "discriminator": {
+          "mapping": {
+            "answering": "#/components/schemas/AnsweringEvent",
+            "error": "#/components/schemas/ErrorEvent",
+            "result": "#/components/schemas/ResultEvent",
+            "retrieving": "#/components/schemas/RetrievingEvent"
+          },
+          "propertyName": "event"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RetrievingEvent"
+          },
+          {
+            "$ref": "#/components/schemas/AnsweringEvent"
+          },
+          {
+            "$ref": "#/components/schemas/ResultEvent"
+          },
+          {
+            "$ref": "#/components/schemas/ErrorEvent"
+          }
+        ],
+        "title": "AskEvent"
+      },
+      "AskFailure": {
+        "enum": [
+          "invalid_question",
+          "no_route",
+          "invalid_choice",
+          "provider_unavailable",
+          "retrieval_failed",
+          "provider_error",
+          "cut_off",
+          "refused",
+          "bad_answer",
+          "ledger_failed"
+        ],
+        "title": "AskFailure",
+        "type": "string"
+      },
+      "AskFinding": {
+        "description": "A rule the model's answer broke: the segment's place in the model's list and the label's\nplace in that segment (from 0), never text from the answer.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/FindingCode"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "segment": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "code",
+          "segment",
+          "source",
+          "message"
+        ],
+        "title": "AskFinding",
+        "type": "object"
+      },
+      "AskRequest": {
+        "additionalProperties": false,
+        "description": "A question: exactly what :func:`vault.answers.ask.ask` takes. The question's own limits\n(text, at most 2,000 characters and 64 terms) are the service's, answered as an ``error``\nevent with ``invalid_question``; a value of the wrong kind (a number for the question, the\ntext ``\"true\"`` for ``deep``) or an unknown key is the fixed-text 422.",
+        "properties": {
+          "deep": {
+            "default": false,
+            "title": "Deep",
+            "type": "boolean"
+          },
+          "override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelChoice"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "AskRequest",
+        "type": "object"
+      },
+      "AskRetrieving": {
+        "properties": {},
+        "title": "AskRetrieving",
+        "type": "object"
+      },
+      "AskSegment": {
+        "properties": {
+          "citations": {
+            "items": {
+              "$ref": "#/components/schemas/AskCitation"
+            },
+            "title": "Citations",
+            "type": "array"
+          },
+          "quote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quote"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SegmentStatus"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "quote",
+          "status",
+          "citations"
+        ],
+        "title": "AskSegment",
+        "type": "object"
+      },
+      "AskSource": {
+        "description": "A passage exactly as it was sent to the model (what the AI saw).",
+        "properties": {
+          "cited": {
+            "title": "Cited",
+            "type": "boolean"
+          },
+          "document_id": {
+            "title": "Document Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "page_end": {
+            "title": "Page End",
+            "type": "integer"
+          },
+          "page_start": {
+            "title": "Page Start",
+            "type": "integer"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/AskSourcePart"
+            },
+            "title": "Parts",
+            "type": "array"
+          },
+          "section_path": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Section Path",
+            "type": "array"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "document_id",
+          "version_id",
+          "title",
+          "page_start",
+          "page_end",
+          "section_path",
+          "text",
+          "parts",
+          "cited"
+        ],
+        "title": "AskSource",
+        "type": "object"
+      },
+      "AskSourcePart": {
+        "description": "The span ``source_start``..``source_end`` of a source's text that is one chunk's, and\nwhere that span is on the pages, in the chunk's own coordinates.",
+        "properties": {
+          "char_end": {
+            "title": "Char End",
+            "type": "integer"
+          },
+          "char_start": {
+            "title": "Char Start",
+            "type": "integer"
+          },
+          "chunk_id": {
+            "title": "Chunk Id",
+            "type": "integer"
+          },
+          "page_end": {
+            "title": "Page End",
+            "type": "integer"
+          },
+          "page_start": {
+            "title": "Page Start",
+            "type": "integer"
+          },
+          "source_end": {
+            "title": "Source End",
+            "type": "integer"
+          },
+          "source_start": {
+            "title": "Source Start",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "chunk_id",
+          "source_start",
+          "source_end",
+          "page_start",
+          "char_start",
+          "page_end",
+          "char_end"
+        ],
+        "title": "AskSourcePart",
+        "type": "object"
+      },
+      "AskWithheld": {
+        "description": "A chunk the egress gate kept on this machine, and why.",
+        "properties": {
+          "chunk_id": {
+            "title": "Chunk Id",
+            "type": "integer"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/Withheld"
+          }
+        },
+        "required": [
+          "chunk_id",
+          "reason"
+        ],
+        "title": "AskWithheld",
+        "type": "object"
+      },
       "DocumentDetail": {
         "properties": {
           "added_at": {
@@ -318,6 +893,36 @@
         "title": "DocumentPages",
         "type": "object"
       },
+      "ErrorEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/AskError"
+          },
+          "event": {
+            "const": "error",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "title": "ErrorEvent",
+        "type": "object"
+      },
+      "ErrorKind": {
+        "enum": [
+          "authentication",
+          "rate_limited",
+          "unavailable",
+          "timeout",
+          "invalid_request",
+          "bad_response"
+        ],
+        "title": "ErrorKind",
+        "type": "string"
+      },
       "FileProperties": {
         "description": "What the current version's bytes say about themselves (a DOCX's core properties, a PDF's\ndocument information dictionary), each cleaned as untrusted text, or null when the file does\nnot say it or says it in a form the vault does not take. ``created`` and ``modified`` are in\nW3CDTF's forms, whichever format the file states them in: a year, a month, a day, or a time\nin UTC to the second (``2026-03-04T05:06:07Z``).",
         "properties": {
@@ -374,6 +979,21 @@
         ],
         "title": "FileProperties",
         "type": "object"
+      },
+      "FindingCode": {
+        "enum": [
+          "invented_label",
+          "repeated_label",
+          "uncited_segment",
+          "missing_quote",
+          "quote_not_found",
+          "empty_segment",
+          "empty_answer",
+          "flag_with_claims",
+          "missing_note"
+        ],
+        "title": "FindingCode",
+        "type": "string"
       },
       "HTTPValidationError": {
         "properties": {
@@ -703,6 +1323,31 @@
         "title": "Me",
         "type": "object"
       },
+      "ModelChoice": {
+        "additionalProperties": false,
+        "description": "A provider and one of its models: the Ask screen's picker, and the core of a route.\n\nStrict: the provider is exactly one of :data:`PROVIDER_NAMES` and the model is text that is a\nmodel id. Nothing is converted (no number becomes text, no case is folded).",
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "enum": [
+              "anthropic",
+              "openai",
+              "fake"
+            ],
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "model"
+        ],
+        "title": "ModelChoice",
+        "type": "object"
+      },
       "NewLabel": {
         "additionalProperties": false,
         "properties": {
@@ -901,6 +1546,42 @@
         ],
         "title": "Reason",
         "type": "string"
+      },
+      "ResultEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/AskAnswer"
+          },
+          "event": {
+            "const": "result",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "title": "ResultEvent",
+        "type": "object"
+      },
+      "RetrievingEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/AskRetrieving"
+          },
+          "event": {
+            "const": "retrieving",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "title": "RetrievingEvent",
+        "type": "object"
       },
       "SearchHit": {
         "properties": {
@@ -1121,6 +1802,16 @@
         ],
         "title": "Segment",
         "type": "object"
+      },
+      "SegmentStatus": {
+        "enum": [
+          "supported",
+          "unverified",
+          "unsupported",
+          "uncited"
+        ],
+        "title": "SegmentStatus",
+        "type": "string"
       },
       "SortKey": {
         "enum": [
@@ -1609,6 +2300,19 @@
         ],
         "title": "ValidationError",
         "type": "object"
+      },
+      "Withheld": {
+        "description": "Why a chunk was not sent (the first that applies, in this order).",
+        "enum": [
+          "database_error",
+          "unknown_chunk",
+          "missing_document",
+          "trashed",
+          "document_local_only",
+          "label_local_only"
+        ],
+        "title": "Withheld",
+        "type": "string"
       }
     }
   },
@@ -1704,6 +2408,51 @@
         "summary": "Read Usage Summary",
         "tags": [
           "usage"
+        ]
+      }
+    },
+    "/api/ask": {
+      "post": {
+        "description": "Answer ``question`` from the vault with validated citations, as Server-Sent Events.\n\nThe question is retrieved against, packed, passed through the egress gate (every provider\nbut the offline fake) and sent to the model that the ``answer`` route names, the\n``answer_deep`` route with ``deep``, or ``override``; one usage row is written per call. The\nanswer comes as one ``result`` event after the whole answer is validated, not token by token.\nA failure after the request was accepted is an ``error`` event with fixed text. One question\nruns at a time; the next waits. The question goes in the body, never in the address, and is\nnever logged.",
+        "operationId": "ask_the_vault_api_ask_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskEvent"
+                }
+              }
+            },
+            "description": "Server-Sent Events: `retrieving` and `answering` at most once each, as those steps are reached, then one `result` or one `error`. Each event is `event: <event>` and one `data:` line holding `data` as JSON."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "description": "No vault is open"
+          }
+        },
+        "summary": "Ask The Vault",
+        "tags": [
+          "ask"
         ]
       }
     },
