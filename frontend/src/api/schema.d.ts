@@ -4,6 +4,52 @@
  */
 
 export interface paths {
+    "/api/ai/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Usage
+         * @description The latest ledger rows, newest first (in the order they were written, by id), up to
+         *     ``limit`` (1 to 100, default 50). To read further, pass the page's ``next_before`` as
+         *     ``before``; rows written meanwhile do not shift the pages, as an offset would.
+         */
+        get: operations["read_usage_api_ai_usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ai/usage/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Usage Summary
+         * @description The calls of one UTC month (``month``, ``YYYY-MM``, from 2000-01 to 9999-12; left out, the
+         *     current month in UTC) added up by provider and task, and in all: calls, ``ok`` and ``error``
+         *     calls, input, cached and output tokens, and the estimated cost in whole nano-dollars with the
+         *     number of ``ok`` calls whose cost is unknown and so not in it. Added up in SQL over
+         *     ``ai_requests``, in one read snapshot, so the groups and the total agree.
+         */
+        get: operations["read_usage_summary_api_ai_usage_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/documents": {
         parameters: {
             query?: never;
@@ -732,6 +778,35 @@ export interface components {
             /** Stages */
             stages: components["schemas"]["StageJobs"][];
         };
+        /** ProviderTaskTotals */
+        ProviderTaskTotals: {
+            /** Cached Tokens */
+            cached_tokens: number;
+            /** Calls */
+            calls: number;
+            /** Error Calls */
+            error_calls: number;
+            /** Est Cost Nanousd */
+            est_cost_nanousd: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Ok Calls */
+            ok_calls: number;
+            /** Output Tokens */
+            output_tokens: number;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "anthropic" | "openai" | "fake";
+            /**
+             * Task
+             * @enum {string}
+             */
+            task: "answer" | "answer_deep" | "classify" | "query_rewrite";
+            /** Unknown Cost Calls */
+            unknown_cost_calls: number;
+        };
         /**
          * Reason
          * @enum {string}
@@ -881,6 +956,31 @@ export interface components {
             /** Value */
             value: string;
         };
+        /**
+         * Totals
+         * @description What a set of calls adds up to; every figure is an exact integer. ``est_cost_nanousd`` sums
+         *     the known estimates only (US dollars x 10^9): ``unknown_cost_calls`` counts the ``ok`` calls
+         *     left out of it because their model has no price, so the cost is complete only when that is 0.
+         *     An ``error`` call has no tokens and no estimate, because the provider reported none.
+         */
+        Totals: {
+            /** Cached Tokens */
+            cached_tokens: number;
+            /** Calls */
+            calls: number;
+            /** Error Calls */
+            error_calls: number;
+            /** Est Cost Nanousd */
+            est_cost_nanousd: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Ok Calls */
+            ok_calls: number;
+            /** Output Tokens */
+            output_tokens: number;
+            /** Unknown Cost Calls */
+            unknown_cost_calls: number;
+        };
         /** UploadResult */
         UploadResult: {
             /** Batch Id */
@@ -889,6 +989,75 @@ export interface components {
             document_id?: string | null;
             outcome: components["schemas"]["Outcome"];
             reason?: components["schemas"]["Reason"] | null;
+        };
+        /**
+         * UsageCall
+         * @description One ledger row, exactly its columns. Token counts are null for an ``error`` call, and the
+         *     cost is null when it is unknown (an error, or a model with no price), never 0.
+         */
+        UsageCall: {
+            /** Cached Tokens */
+            cached_tokens: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Doc Count */
+            doc_count: number;
+            /** Error Kind */
+            error_kind: ("authentication" | "rate_limited" | "unavailable" | "timeout" | "invalid_request" | "bad_response") | null;
+            /** Est Cost Nanousd */
+            est_cost_nanousd: number | null;
+            /** Id */
+            id: number;
+            /** Input Tokens */
+            input_tokens: number | null;
+            /** Latency Ms */
+            latency_ms: number;
+            /** Model */
+            model: string;
+            /** Output Tokens */
+            output_tokens: number | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "anthropic" | "openai" | "fake";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "error";
+            /**
+             * Task
+             * @enum {string}
+             */
+            task: "answer" | "answer_deep" | "classify" | "query_rewrite";
+        };
+        /** UsageCalls */
+        UsageCalls: {
+            /** Items */
+            items: components["schemas"]["UsageCall"][];
+            /** Limit */
+            limit: number;
+            /** Next Before */
+            next_before: number | null;
+        };
+        /** UsageSummary */
+        UsageSummary: {
+            /** Ends At */
+            ends_at: string | null;
+            /** Groups */
+            groups: components["schemas"]["ProviderTaskTotals"][];
+            /** Month */
+            month: string;
+            /**
+             * Starts At
+             * Format: date-time
+             */
+            starts_at: string;
+            total: components["schemas"]["Totals"];
         };
         /**
          * ValidationError
@@ -914,6 +1083,68 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    read_usage_api_ai_usage_get: {
+        parameters: {
+            query?: {
+                /** @description Rows per page, 1 to 100; left out, 50 */
+                limit?: number;
+                /** @description Only rows with an id below this one: the next_before of the last page */
+                before?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageCalls"];
+                };
+            };
+            /** @description limit, before or a query parameter is not one the route takes */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    read_usage_summary_api_ai_usage_summary_get: {
+        parameters: {
+            query?: {
+                /** @description A UTC month, YYYY-MM; left out, the current one */
+                month?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageSummary"];
+                };
+            };
+            /** @description The month or a query parameter is not one the route takes */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     read_documents_api_documents_get: {
         parameters: {
             query?: {
