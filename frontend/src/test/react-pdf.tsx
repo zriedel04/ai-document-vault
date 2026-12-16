@@ -4,6 +4,7 @@
  * record what the viewer passes and play the outcome a test scripted.
  */
 import { type ReactNode, useEffect, useState } from "react";
+import type { PDFDocumentProxy } from "pdfjs-dist";
 import type { DocumentProps, PageProps } from "react-pdf";
 
 import { playing, seen } from "./react-pdf-script";
@@ -35,10 +36,10 @@ export function Document(props: DocumentProps) {
         setState("error");
         return;
       }
-      // Only numPages is read by the viewer.
-      onLoadSuccess?.({ numPages: script.pages } as Parameters<
-        NonNullable<typeof onLoadSuccess>
-      >[0]);
+      // Only numPages is read by the viewer. A loaded document is a PDFDocumentProxy, which jsdom
+      // cannot build, so the stand-in is a plain object that holds what the viewer reads.
+      const loaded: Pick<PDFDocumentProxy, "numPages"> = { numPages: script.pages };
+      onLoadSuccess?.(loaded as PDFDocumentProxy);
       setState("ok");
     });
     return () => {
