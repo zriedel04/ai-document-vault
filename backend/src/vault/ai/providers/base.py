@@ -9,7 +9,8 @@ and a provider adapter, so they are checked when they are built, not by each ada
   (:class:`SourceBlock`), not a pre-formatted string, so an adapter can use a provider's native
   document features; their labels are ``S1`` to ``Sn`` in order (ADR 0011), and nothing in a
   request names a database id: the server alone maps a label to a chunk. Which chunks may be in
-  ``sources`` at all is the egress gate's decision (ADR 0010), which comes with the AI service.
+  ``sources`` at all is the egress gate's decision (ADR 0010), which Ask the Vault applies
+  (:mod:`vault.answers.ask`).
 - **Response.** ``text``, ``structured``, ``usage`` (input, output and cached tokens, as the
   provider reports them), ``stop_reason``, ``provider_request_id`` and ``latency_ms``.
 - **Structured output.** A request with ``output_schema`` gets ``structured``: the JSON object
@@ -239,8 +240,11 @@ class SourceBlock:
     """One retrieved passage, labelled for the model (``S1``...). ``text`` is untrusted data.
 
     ``title`` is the document's title as the library shows it and ``page_start``/``page_end`` its
-    page range (both or neither: a TXT has no pages). No database id: the server keeps the map
-    from label to chunk (ADR 0011).
+    page range (both or neither: a TXT has no pages). ``section`` is the passage's section path,
+    the headings above it from the outermost in, each text that is not blank (empty when the
+    passage sits under no heading), so a passage that continues a section keeps the heading it
+    needs to be read (plan section 8, step 7). No database id: the server keeps the map from label
+    to chunk (ADR 0011).
     """
 
     label: str
@@ -248,6 +252,7 @@ class SourceBlock:
     text: str = field(repr=False)
     page_start: int | None = None
     page_end: int | None = None
+    section: tuple[str, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.label, str) or not re.fullmatch(r"S[1-9][0-9]{0,3}", self.label):
@@ -255,6 +260,11 @@ class SourceBlock:
             raise ValueError(msg)
         _text(self.title, "a source's title")
         _text(self.text, "a source's text")
+        if not isinstance(self.section, tuple):
+            msg = "a source's section must be a tuple of headings"
+            raise ValueError(msg)
+        for heading in self.section:
+            _text(heading, "a source's section heading")
         if (self.page_start is None) != (self.page_end is None):
             msg = "a source has both page_start and page_end, or neither"
             raise ValueError(msg)

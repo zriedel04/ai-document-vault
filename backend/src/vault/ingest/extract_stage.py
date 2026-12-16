@@ -13,8 +13,8 @@ was deleted, ends without changing anything.
 2. The extractor for the type (``EXTRACTORS``) runs in the sandbox (``vault.jobs.sandbox``) with
    the configured limits, the text extractors with the configured fallback code page. Nothing is
    locked meanwhile. Its result is checked before it is stored: the extractor and version the
-   entry point writes, an encoding that extractor can report, no headings from an extractor that
-   finds none (PDF), measurements of the text layer from the PDF extractor and from no other
+   entry point writes, an encoding that extractor can report, measurements of the text layer
+   from the PDF extractor and from no other
    (``vault.ingest.text_layer.check_layer``), and the page rules of ``vault.db.pages``
    (``ExtractionResultError``), because a child that a hostile file took over writes its own
    answer. The OCR decision for each PDF page (``vault.ingest.text_layer.judge``) is made here,
@@ -42,9 +42,10 @@ the sandbox:
   ``SETUP_DELAY``, its error's class name showing why it waits; the document stays
   ``processing`` and is never failed by it.
 
-The types extracted are TXT, Markdown, DOCX and PDF. A PDF is read by its text layer only
-(``vault.ingest.extractors.pdf``, ``pdf-2``): a version on ADR 0015, which stays Proposed until
-the owner's PDF spike has run, so the extractor may still change or be replaced. A PDF page with
+The types extracted are TXT, Markdown, DOCX and PDF. A PDF is read by its text layer only, with
+headings from its outline (``vault.ingest.extractors.pdf``, ``pdf-3``): a version on ADR 0015,
+which stays Proposed until the owner's PDF spike has run, so the extractor may still change or be
+replaced. A PDF page with
 no text layer (a scan) is stored as an empty page and the document completes like any other: the
 chunk stage makes it searchable with no chunks for those pages. A page whose text layer is empty,
 too sparse for its area or mostly unreadable glyphs keeps the text it has and is marked for OCR
@@ -52,6 +53,22 @@ too sparse for its area or mostly unreadable glyphs keeps the text it has and is
 which finds them by that mark; nothing here runs OCR. A PDF that needs a password, has no pages,
 is over the extractor's caps or cannot be parsed fails the attempt as an extractor that raised
 (``SandboxChildError``).
+
+Pages stored by an extractor version other than the one ``EXTRACTORS`` names for their type now
+(``pdf-1`` pages once the extractor is ``pdf-2``, say) are extracted again: ``queue_outdated``
+runs at start-up, before any worker, and queues an ``extract`` job for each such current version
+whose last extraction of those bytes completed (the plan's invalidation by hash chain: an
+extractor version that changes re-queues the stages that depend on it). The job is an ordinary
+one: its pages replace the old ones in one transaction, which removes the version's chunks and
+their keyword index rows with them (a foreign-key cascade), and its chunk job writes the new
+chunks and index rows in another, as after any extraction. Until the extraction commits, the old
+pages and chunks stay as they were; between the two commits the version has no chunks, so
+keyword search does not find it for that moment. The document's state is left alone. A version whose
+last ``extract`` job for those bytes is still open or failed is left alone (the open one runs, and
+a failed one is the Retry button's), so a new extractor that fails on a file fails it once, by the
+queue's own attempts and with its document marked Failed as any failed extraction does, and is
+not queued again at every start-up. A document in the trash is skipped; it is queued at the first
+start-up after it is restored.
 
 A type with no extractor yet (PNG and JPEG, which wait on the OCR stage) is never claimed: the
 worker pool claims ``extract`` jobs only for the types in ``EXTRACTORS`` (``EXTENSIONS``), so those
@@ -70,13 +87,14 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
-from sqlalchemy import Connection, Engine, select
+from sqlalchemy import Connection, Engine, case, exists, select
 
 from vault.db import ids
 from vault.db.engine import read_snapshot, write_transaction
 from vault.db.pages import PageHeading, PageText, check_pages, write_pages
+from vault.db.schema import TRASHED, document_versions, documents, jobs
 from vault.db.schema import blobs as blob_rows
-from vault.db.schema import document_versions, documents
+from vault.db.schema import pages as page_rows
 from vault.ingest.chunk_stage import CHUNK_STAGE
 from vault.ingest.extractors import Extraction, Page
 from vault.ingest.extractors import text as text_extractor
@@ -84,7 +102,7 @@ from vault.ingest.setup_failures import run_deferring_setup
 from vault.ingest.text_layer import check_layer, judge
 from vault.ingest.validate import TEXT_BOMS
 from vault.jobs import sandbox
-from vault.jobs.queue import Completion, Job, JobQueue
+from vault.jobs.queue import Completion, Job, JobQueue, current_work
 from vault.jobs.sandbox import SandboxLimits
 from vault.jobs.worker import Handler
 from vault.storage.blobs import BlobStore
@@ -102,13 +120,12 @@ _TEXT_ENCODINGS: Final = frozenset(
 @dataclass(frozen=True)
 class Extractor:
     """How a blob type is extracted: the sandbox entry point, the extractor name and version its
-    result must carry, whether it takes the fallback code page (and may report it), whether it
-    can find headings at all, and whether it measures each page's text layer (and must)."""
+    result must carry, whether it takes the fallback code page (and may report it), and whether it
+    measures each page's text layer (and must)."""
 
     entry: str
     version: str
     text: bool
-    headings: bool = True
     layers: bool = False
 
     def encodings(self, fallback: str) -> frozenset[str | None]:
@@ -120,15 +137,13 @@ class Extractor:
 
 # By the blob's canonical extension (``vault.ingest.validate.EXTENSIONS``). The DOCX and PDF
 # versions are written out so the server never imports python-docx or loads PDFium; a test ties
-# each to its extractor's VERSION. ``pdf-2`` finds no headings (pdfplumber's font sizes, in ADR
-# 0015's proposal, are not used yet), so a PDF answer that holds one is refused; it is the only
-# extractor that measures text layers.
+# each to its extractor's VERSION. ``pdf`` is the only extractor that measures text layers.
 EXTRACTORS: Final[Mapping[str, Extractor]] = MappingProxyType(
     {
         "txt": Extractor("text", text_extractor.VERSION, text=True),
         "md": Extractor("markdown", text_extractor.VERSION, text=True),
         "docx": Extractor("docx", "docx-1", text=False),
-        "pdf": Extractor("pdf", "pdf-2", text=False, headings=False, layers=True),
+        "pdf": Extractor("pdf", "pdf-3", text=False, layers=True),
     }
 )
 EXTENSIONS: Final = frozenset(EXTRACTORS)
@@ -266,7 +281,6 @@ def _checked(
         not isinstance(result, Extraction)
         or result.extractor != extractor.version
         or result.encoding not in extractor.encodings(fallback)
-        or (not extractor.headings and any(page.headings for page in result.pages))
     ):
         raise ExtractionResultError
     try:
@@ -314,6 +328,54 @@ def _failed(
     queue, job = finish
     status = queue.fail(job.id, job.worker_id, error, connection=connection)
     return Outcome.FAILED if status == "failed" else Outcome.RETRY
+
+
+def queue_outdated(engine: Engine, queue: JobQueue) -> int:
+    """Queue an ``extract`` job, in one transaction, for every current version of a document not
+    in the trash whose stored pages were written by another extractor version than the one
+    ``EXTRACTORS`` names for its type, unless the latest ``extract`` job for its bytes (its
+    document's current work for the stage, ``current_work``) is still open or has failed.
+    Returns how many were queued.
+
+    Run it at start-up, before any worker. A job it queues either stores pages of the current
+    version, after which nothing is outdated, or ends open or failed, after which this skips the
+    version: it never queues the same work twice, and a failure is never retried by a start-up."""
+    expected = case(
+        {ext: extractor.version for ext, extractor in EXTRACTORS.items()},
+        value=blob_rows.c.ext,
+    )
+    previous = jobs.alias("previous_extract")
+    outdated = (
+        select(documents.c.id, document_versions.c.blob_sha256)
+        .select_from(
+            documents.join(
+                document_versions,
+                (document_versions.c.id == documents.c.current_version_id)
+                & (document_versions.c.document_id == documents.c.id),
+            ).join(blob_rows, blob_rows.c.sha256 == document_versions.c.blob_sha256)
+        )
+        .where(
+            documents.c.state != TRASHED,
+            blob_rows.c.ext.in_(sorted(EXTENSIONS)),
+            exists().where(
+                page_rows.c.version_id == document_versions.c.id,
+                page_rows.c.extractor != expected,
+            ),
+            ~exists().where(
+                previous.c.document_id == documents.c.id,
+                previous.c.stage == EXTRACT_STAGE,
+                previous.c.input_hash == document_versions.c.blob_sha256,
+                previous.c.status != "done",
+                current_work(previous),
+            ),
+        )
+        .order_by(documents.c.created_at, documents.c.id)
+    )
+    with write_transaction(engine) as connection:
+        found = connection.execute(outdated).all()
+        for row in found:
+            queue.enqueue(row.id, EXTRACT_STAGE, row.blob_sha256, connection=connection)
+    return len(found)
 
 
 def handler(

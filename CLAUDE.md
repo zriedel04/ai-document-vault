@@ -16,8 +16,8 @@ Codex may review any PR and post comments. Retrieve every finding and sort each 
 | Not valid | Reply with the evidence, such as the `file:line` or a test that shows it, and resolve the thread |
 
 - Never apply a suggestion blindly, and never dismiss one without checking it.
-- Address one Codex pass at a time. Do not request another review and do not loop: after fixing a pass, report to the owner, who decides whether another review is needed.
-- Do not merge a pull request, whatever its review or CI state. The owner merges after explicitly approving.
+- Address one Codex pass at a time. After a pass is fixed and CI is green on the new head, comment `@codex review` to request the next pass. Stop after five passes on one PR without a clean review and report to the owner instead.
+- Merge only under the merge rule in `AGENTS.md` (review process, step 6): Codex clean on the current head commit (read the `codex-review-state` marker in its summary comment: `commit_sha` equal to the head and `has_any_findings` false), every check green, no conflict, no open thread, and no owner decision needed. Use a merge commit, then confirm the head is on `main` (`git merge-base --is-ancestor`) before calling it merged. When in doubt, leave the PR for the owner.
 - Treat repeated findings as a signal about the author, not just the code. Record the pattern under "Lessons from review" below so the next change avoids it.
 
 ## Lessons from review
