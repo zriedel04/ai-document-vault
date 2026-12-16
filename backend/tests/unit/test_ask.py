@@ -660,11 +660,28 @@ def test_a_task_with_no_route_and_a_provider_with_no_adapter_fail_before_any_cal
     with pytest.raises(AskFailedError) as raised:
         ask(engine, no_route, QUESTION)
     assert raised.value.failure is AskFailure.NO_ROUTE
-    # The default route is Anthropic, which has no adapter in this version.
+    # OpenAI has no adapter in this version.
+    openai = {"answer": {"provider": "openai", "model": "gpt-5"}}
     with pytest.raises(AskFailedError) as raised:
-        ask(engine, Settings(), QUESTION)
+        ask(engine, Settings.model_validate({"ai": {"routes": openai}}), QUESTION)
     assert raised.value.failure is AskFailure.PROVIDER_UNAVAILABLE
     assert ledger(engine) == []
+
+
+def test_the_default_route_reaches_the_anthropic_adapter_which_has_no_key_yet(
+    engine: Engine,
+) -> None:
+    # The registry makes the Anthropic adapter without a key until the key store is wired, so
+    # the call fails as an authentication error before anything is sent, and is recorded.
+    add_document(engine, SYLLABUS_TITLE, SYLLABUS)
+    with pytest.raises(AskFailedError) as raised:
+        ask(engine, Settings(), QUESTION)
+    assert (raised.value.failure, raised.value.kind) == (
+        AskFailure.PROVIDER_ERROR,
+        ErrorKind.AUTHENTICATION,
+    )
+    (row,) = ledger(engine)
+    assert (row.provider, row.status, row.error_kind) == ("anthropic", "error", "authentication")
 
 
 def test_the_registry_serves_the_offline_provider(engine: Engine) -> None:
