@@ -31,6 +31,22 @@ seals, and a snapshot folder without ``vault.db``, which the next run counts and
 owner. Two runs on one target take turns through an operating-system lock on ``backup.lock``, which
 is released when a process ends however it ends.
 
+Retention (section 17: "the last 14 daily and 12 monthly database snapshots"). After a run that
+published its snapshot and copied every blob it lists (no problem counted), the complete snapshots
+are thinned out under the same lock: the newest snapshot of each of the 14 most recent UTC days
+that have one and the newest of each of the 12 most recent UTC months that have one are kept, and
+so is the snapshot just written; every other complete snapshot is removed. A run that failed, or
+that counted a problem, removes nothing. Only a real folder whose name is exactly a time this
+module writes (``STAMP_FORMAT``, a real date and time) and that holds a ``vault.db`` is ever
+removed, and only if it holds nothing but the files a snapshot publishes, each a real file with
+no other name; anything else in ``snapshots/`` (another name, a link or junction, an incomplete
+snapshot) is left alone and counted. A snapshot is removed by first renaming its folder to
+``<time>.removing``, which is one atomic step that either happens or not and which no restore,
+seal or count takes for a snapshot, and only then deleting its files and the folder: a run killed
+or failing in between leaves a ``.removing`` folder, never a half-deleted snapshot under a
+snapshot's name, and the next run finishes it. Blobs are never removed: they are shared by every
+snapshot, and deciding that no kept snapshot needs one would mean reading each kept database.
+
 A symbolic link, a Windows junction or any other reparse point in the target path, or where a
 folder of the backup belongs, is refused, as the blob store refuses one in the vault. Like the
 store's, the check is made just before each level is used: it guards against a damaged or
@@ -46,10 +62,10 @@ import re
 import sqlite3
 import stat
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import BinaryIO, Final, cast
 
@@ -86,6 +102,10 @@ PARTIAL: Final = ".partial"
 STAMP_FORMAT: Final = "%Y-%m-%dT%H%M%SZ"  # no colon: Windows does not allow one in a name
 STAMP: Final = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}Z")  # always ``fullmatch``
 SQLITE_TIMEOUT_SECONDS: Final = 30.0
+KEEP_DAILY: Final = 14  # section 17: the newest snapshot of each of the last 14 days with one
+KEEP_MONTHLY: Final = 12  # and of each of the last 12 months with one
+REMOVING: Final = ".removing"  # a snapshot folder being removed: never a snapshot again
+REMOVING_NAME: Final = re.compile(STAMP.pattern + re.escape(REMOVING))  # always ``fullmatch``
 
 
 def _sealed(mode: int) -> int:
@@ -96,6 +116,8 @@ def _sealed(mode: int) -> int:
 
 # Every file a snapshot publishes, and the exact mode it ends with.
 SNAPSHOT_FILES: Final = {DATABASE: READ_ONLY, CONFIG: READ_ONLY, TOKEN: OWNER_ONLY}
+# The only names retention deletes inside a snapshot folder: its files and their temporary names.
+REMOVABLE_FILES: Final = frozenset({*SNAPSHOT_FILES, *(name + PARTIAL for name in SNAPSHOT_FILES)})
 
 
 class BackupError(Exception):
@@ -115,6 +137,10 @@ class BackupResult:
     cleaned: int  # leftovers of an interrupted run removed, or blobs and snapshot files re-sealed
     private: bool | None  # Windows: is the target, all of it, owner-only? None elsewhere
     token_missing: bool  # the vault had no local-token yet, so the snapshot has none
+    removed: int  # older snapshots removed by retention in this run
+    not_removed: int  # snapshots retention would remove but could not (left whole or .removing)
+    foreign: int  # entries in snapshots/ that are not a snapshot this module writes, left alone
+    pruned: bool  # did retention run (False when the run counted a problem)
 
     @property
     def problems(self) -> int:
@@ -460,6 +486,182 @@ def _tree_is_private(target: Path) -> bool:
     return True
 
 
+def snapshot_time(name: str) -> datetime | None:
+    """The UTC time a snapshot folder's name gives, or None unless the name is exactly one this
+    module writes: ``STAMP`` in full, a real date and time, and the same text when written again
+    (so ``2026-02-30T000000Z`` or ``2026-10-17T246000Z`` is not a snapshot's name)."""
+    if not STAMP.fullmatch(name):
+        return None
+    try:
+        moment = datetime.strptime(name, STAMP_FORMAT).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return moment if moment.strftime(STAMP_FORMAT) == name else None
+
+
+def kept_snapshots(
+    names: Iterable[str], *, daily: int = KEEP_DAILY, monthly: int = KEEP_MONTHLY
+) -> set[str]:
+    """The names retention keeps among the given snapshot names: the newest of each of the
+    ``daily`` most recent UTC days that have one, and the newest of each of the ``monthly`` most
+    recent UTC months that have one. A name that is not a snapshot's (:func:`snapshot_time`) is
+    neither kept nor counted; the caller never removes one."""
+    dated = sorted(
+        ((moment, name) for name in names if (moment := snapshot_time(name)) is not None),
+        reverse=True,
+    )
+    days: set[date] = set()
+    months: set[tuple[int, int]] = set()
+    kept: set[str] = set()
+    for moment, name in dated:  # newest first, so the first of a day or month is its newest
+        day = moment.date()
+        if day not in days and len(days) < daily:
+            days.add(day)
+            kept.add(name)
+        month = (moment.year, moment.month)
+        if month not in months and len(months) < monthly:
+            months.add(month)
+            kept.add(name)
+    return kept
+
+
+def _removable(folder: Path) -> bool:
+    """Does the folder hold only files a snapshot publishes (or their temporary names), each a
+    real file with no other name? Anything else (a file the owner put there, a subfolder, a link,
+    a hard link whose mode Windows would have to change to delete it) keeps the snapshot whole."""
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        status = _lstat(entry)
+        if entry.name not in REMOVABLE_FILES or not _is_real_file(status):
+            return False
+        assert status is not None  # noqa: S101 - narrowed by the check above, for the type checker
+        if status.st_nlink != 1:
+            return False
+    return True
+
+
+def _clear(folder: Path) -> bool:
+    """Delete a ``.removing`` folder's files and then the folder; True if it is gone. Only the
+    entries :func:`_removable` accepts are deleted, each checked again just before (a link is
+    never followed or removed, a file with another name is never made writable); anything else,
+    or a deletion that fails, leaves the folder for the next run, which tries again."""
+    status = _lstat(folder)
+    if not _is_real_dir(status):
+        return False
+    gone = True
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        entry_status = _lstat(entry)
+        if entry_status is None:  # pragma: no cover - removed meanwhile
+            continue
+        if (
+            entry.name not in REMOVABLE_FILES
+            or not _is_real_file(entry_status)
+            or entry_status.st_nlink != 1
+        ):
+            gone = False
+            continue
+        try:
+            # Windows cannot delete a read-only file, so it is made writable first; a file that
+            # then cannot be deleted is made read-only again, as it was.
+            entry.chmod(stat.S_IMODE(entry_status.st_mode) | WRITABLE)
+            try:
+                entry.unlink()
+            except BaseException:
+                with suppress(OSError):
+                    entry.chmod(stat.S_IMODE(entry_status.st_mode))
+                raise
+        except OSError:
+            gone = False
+    if not gone:
+        return False
+    try:
+        folder.rmdir()
+    except OSError:
+        return False
+    return True
+
+
+@dataclass
+class _Pruned:
+    removed: int = 0
+    not_removed: int = 0
+    foreign: int = 0
+
+
+def _finish_removals(snapshots: Path) -> tuple[int, int]:
+    """Finish the removals a killed or failed run left as ``<time>.removing`` folders: (finished,
+    left). Run under the target lock before anything is written."""
+    finished = left = 0
+    for entry in sorted(snapshots.iterdir()):
+        if REMOVING_NAME.fullmatch(entry.name) and _is_real_dir(_lstat(entry)):
+            if _clear(entry):
+                finished += 1
+            else:
+                left += 1
+    return finished, left
+
+
+def _prune(snapshots: Path, mine: Path, *, remove: bool) -> _Pruned:
+    """Count the entries of ``snapshots/`` that are not snapshots and, with ``remove``, remove
+    the complete snapshots retention does not keep (module docstring). ``mine``, the snapshot
+    this run wrote, is always kept. Under the target lock, after the run published its snapshot."""
+    pruned = _Pruned()
+    complete: dict[str, Path] = {}
+    for entry in sorted(snapshots.iterdir()):
+        status = _lstat(entry)
+        if REMOVING_NAME.fullmatch(entry.name) and _is_real_dir(status):
+            continue  # counted by _finish_removals
+        if snapshot_time(entry.name) is None or not _is_real_dir(status):
+            pruned.foreign += 1  # another name, or a link, a junction or a file under a time
+            continue
+        if _is_real_file(_lstat(entry / DATABASE)):
+            complete[entry.name] = entry
+        # Without vault.db it is an incomplete snapshot, counted as such and left to the owner.
+    if not remove:
+        return pruned
+    keep = kept_snapshots(complete) | {mine.name}
+    for name, folder in complete.items():
+        if name in keep:
+            continue
+        if _remove_snapshot(folder):
+            pruned.removed += 1
+        else:
+            pruned.not_removed += 1
+    return pruned
+
+
+def _remove_snapshot(folder: Path) -> bool:
+    """Remove one complete snapshot: check it again, rename it to ``<time>.removing`` (one step:
+    the snapshot is whole under its name or gone from it), check that the renamed entry is the
+    folder that was checked, and delete it (:func:`_clear`). False if it is still whole (nothing
+    was changed) or the deletion stopped part way (a ``.removing`` folder is left)."""
+    status = _lstat(folder)
+    if not _is_real_dir(status) or not _removable(folder):
+        return False
+    assert status is not None  # noqa: S101 - narrowed by the check above, for the type checker
+    doomed = folder.with_name(folder.name + REMOVING)
+    if _lstat(doomed) is not None:
+        return False  # never rename onto an entry, even an empty folder
+    try:
+        folder.rename(doomed)
+    except OSError:
+        return False  # Windows: a file in it is open (a restore reading it); the snapshot is whole
+    moved = _lstat(doomed)
+    if not _is_real_dir(moved):
+        return False  # pragma: no cover - replaced between the rename and this look
+    assert moved is not None  # noqa: S101 - narrowed by the check above, for the type checker
+    if (moved.st_dev, moved.st_ino) != (status.st_dev, status.st_ino):
+        return False  # pragma: no cover - another folder took the name; it is not deleted
+    return _clear(doomed)
+
+
 @dataclass
 class _Counts:
     copied: int = 0
@@ -559,6 +761,8 @@ def run_backup(
             msg = "the backup's blob folder holds a link or something else out of place"
             raise BackupError(msg) from None
         cleaned += _seal_snapshots(snapshots)
+        finished, left = _finish_removals(snapshots)
+        cleaned += finished
         name = now().astimezone(UTC).strftime(STAMP_FORMAT)
         folder = snapshots / name
         try:
@@ -591,6 +795,10 @@ def run_backup(
             _undo(folder, created)
             raise
         incomplete = _count_incomplete(snapshots, folder)
+        # Only after a run that copied everything: a snapshot with problems is not one to keep
+        # in place of older ones, and the owner should look first.
+        problems = counts.missing + counts.damaged + counts.unreadable + counts.mismatched
+        pruned = _prune(snapshots, folder, remove=problems == 0)
         if private:
             # The folder alone is not the backup: every folder and file below it, old and new.
             private = tree(target)
@@ -606,4 +814,8 @@ def run_backup(
         cleaned=cleaned,
         private=private,
         token_missing=token is None,
+        removed=pruned.removed,
+        not_removed=left + pruned.not_removed,
+        foreign=pruned.foreign,
+        pruned=problems == 0,
     )

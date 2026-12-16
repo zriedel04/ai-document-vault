@@ -32,6 +32,7 @@ from vault.db.migrate import upgrade_to_latest
 from vault.ingest.importer import Importer, ImportRequest
 from vault.storage import acl
 from vault.storage import backup as backup_module
+from vault.storage import restore as restore_module
 from vault.storage.backup import (
     BackupError,
     BackupResult,
@@ -330,7 +331,8 @@ class TestABackup:
         now = clock()
         first = run_backup(vault, target, now=now)
         before = {p: os.lstat(p).st_mtime_ns for p in (target / "blobs").rglob("*") if p.is_file()}
-        second = run_backup(vault, target, now=now)
+        # The next day, so retention keeps both (one a day).
+        second = run_backup(vault, target, now=clock(START + timedelta(days=1)))
         assert (second.copied, second.present, second.problems) == (0, 3, 0)
         assert second.snapshot != first.snapshot
         after = {p: os.lstat(p).st_mtime_ns for p in (target / "blobs").rglob("*") if p.is_file()}
@@ -670,7 +672,7 @@ class TestAnInterruptedBackup:
         killed = target / "snapshots" / "2026-10-17T120000Z"
         killed.mkdir()
         (killed / "vault.db.partial").write_bytes(b"part of a database")
-        result = backup(vault, target, now=clock(START + timedelta(hours=1)))
+        result = backup(vault, target, now=clock(START + timedelta(days=1)))
         assert result.cleaned == 2
         assert result.incomplete == 1
         assert result.snapshot != first.snapshot
@@ -681,7 +683,7 @@ class TestAnInterruptedBackup:
     def test_two_backups_to_one_target_take_turns(self, vault: Path, target: Path) -> None:
         backup(vault, target)
         with backup_module._target_lock(target), pytest.raises(BackupError, match="still running"):
-            backup(vault, target, now=clock(START + timedelta(hours=1)))
+            backup(vault, target, now=clock(START + timedelta(days=1)))
 
 
 class _Killed(BaseException):
@@ -744,7 +746,7 @@ class TestAKillAfterPublishing:
         if window == "linked":
             assert os.lstat(killed / name).st_nlink == 2  # the temporary name is kept
         result = backup(
-            vault, target, config_file=config_file, now=clock(START + timedelta(hours=1))
+            vault, target, config_file=config_file, now=clock(START + timedelta(days=1))
         )
         assert result.cleaned == 1
         assert result.problems == 0
@@ -766,16 +768,14 @@ class TestAKillAfterPublishing:
         (folder / "config.toml").chmod(0o555)  # an execute bit
         (folder / "local-token").chmod(0o440)  # readable by the group
         result = backup(
-            vault, target, config_file=config_file, now=clock(START + timedelta(hours=1))
+            vault, target, config_file=config_file, now=clock(START + timedelta(days=1))
         )
         # Windows keeps only the read-only attribute, which each of these modes sets.
         expected = 0 if os.name == "nt" else 3  # not acl.IS_WINDOWS, which conftest patches
         assert result.cleaned == expected
         for name, mode in SNAPSHOT_MODES.items():
             assert mode_of(folder / name) == mode
-        again = backup(
-            vault, target, config_file=config_file, now=clock(START + timedelta(hours=2))
-        )
+        again = backup(vault, target, config_file=config_file, now=clock(START + timedelta(days=2)))
         assert again.cleaned == 0
 
     def test_a_snapshot_file_with_another_name_is_refused_and_left_alone(
@@ -788,7 +788,7 @@ class TestAKillAfterPublishing:
         os.link(database, outside)
         before = mode_of(outside)
         with pytest.raises(BackupError, match="hard link"):
-            backup(vault, target, now=clock(START + timedelta(hours=1)))
+            backup(vault, target, now=clock(START + timedelta(days=1)))
         assert mode_of(outside) == before
 
     def test_a_link_where_a_snapshot_file_belongs_is_refused(
@@ -804,7 +804,7 @@ class TestAKillAfterPublishing:
         link(outside, token)
         before = mode_of(outside)
         with pytest.raises(BackupError, match="snapshot's file"):
-            backup(vault, target, now=clock(START + timedelta(hours=1)))
+            backup(vault, target, now=clock(START + timedelta(days=1)))
         assert mode_of(outside) == before
 
     def test_a_linked_snapshot_folder_is_not_entered(
@@ -817,7 +817,7 @@ class TestAKillAfterPublishing:
         (outside / "vault.db").chmod(0o644)
         link(outside, target / "snapshots" / "2026-01-01T000000Z")
         before = mode_of(outside / "vault.db")
-        result = backup(vault, target, now=clock(START + timedelta(hours=1)))
+        result = backup(vault, target, now=clock(START + timedelta(days=1)))
         assert result.cleaned == 0
         assert mode_of(outside / "vault.db") == before
 
@@ -1277,14 +1277,18 @@ class TestTheCommandLine:
         result = BackupResult(
             snapshot="2026-10-17T143005Z", copied=1, present=2, missing=3, damaged=4,
             unreadable=5, mismatched=6, incomplete=7, cleaned=8, private=False,
-            token_missing=True,
+            token_missing=True, removed=9, not_removed=10, foreign=11, pruned=False,
         )  # fmt: skip
         text = "\n".join(cli.report(result))
-        for figure in ("missing", "damaged", "unreadable", "mismatched", "incomplete"):
+        for figure in (
+            "missing", "damaged", "unreadable", "mismatched", "incomplete", "removed",
+            "not_removed", "foreign",
+        ):  # fmt: skip
             assert str(getattr(result, figure)) in text
         assert "tidied up: 8" in text
         assert "Warning: other accounts" in text
         assert "no local-token yet" in text
+        assert "No older snapshot was removed" in text
         assert result.problems == 3 + 4 + 5 + 6
 
 
@@ -1335,3 +1339,338 @@ def test_an_engine_is_not_needed_to_read_the_snapshot(vault: Path, target: Path)
     finally:
         copy.close()
     assert sorted(p.name for p in folder.iterdir()) == ["local-token", "vault.db"]
+
+
+def stamp(moment: datetime) -> str:
+    return moment.strftime(backup_module.STAMP_FORMAT)
+
+
+def fake_snapshot(target: Path, name: str, *, complete: bool = True) -> Path:
+    """A snapshot folder as a backup leaves it, with synthetic files in their exact modes."""
+    folder = target / "snapshots" / name
+    folder.mkdir(parents=True)
+    files = {"config.toml": 0o444, "local-token": 0o400}
+    if complete:
+        files["vault.db"] = 0o444
+    for file, mode in files.items():
+        (folder / file).write_text("synthetic snapshot file\n")
+        (folder / file).chmod(mode)
+    return folder
+
+
+def snapshot_names(target: Path) -> set[str]:
+    return {entry.name for entry in (target / "snapshots").iterdir()}
+
+
+class TestWhichSnapshotsAreKept:
+    """``kept_snapshots``: the newest of each of the 14 most recent days with one, and of each of
+    the 12 most recent months with one (section 17)."""
+
+    def test_the_newest_of_each_of_the_last_fourteen_days(self) -> None:
+        names = [
+            stamp(datetime(2026, 10, day, hour, tzinfo=UTC))
+            for day in range(1, 21)
+            for hour in (6, 18)
+        ]
+        kept = backup_module.kept_snapshots(names)
+        # Days 7 to 20, the 18:00 run of each; day 20's is also October's newest.
+        assert kept == {stamp(datetime(2026, 10, day, 18, tzinfo=UTC)) for day in range(7, 21)}
+
+    def test_only_days_that_have_a_snapshot_count(self) -> None:
+        # Every third day from 1 January to 29 March: the 14 most recent are 19 January onwards,
+        # which also holds the newest of each month, so the six before it go.
+        days = [datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=3 * n) for n in range(20)]
+        kept = backup_module.kept_snapshots(stamp(day) for day in days)
+        assert kept == {stamp(day) for day in days[-14:]}
+        assert min(days[-14:]) == datetime(2026, 1, 19, tzinfo=UTC)
+
+    def test_the_newest_of_each_of_the_last_twelve_months(self) -> None:
+        names: list[str] = []
+        newest_of_month: list[str] = []
+        for n in range(24):
+            year, month = 2025 + n // 12, n % 12 + 1
+            first = datetime(year, month, 1, tzinfo=UTC)
+            last = (first + timedelta(days=32)).replace(day=1) - timedelta(seconds=1)
+            names += [stamp(first), stamp(last)]
+            newest_of_month.append(stamp(last))
+        kept = backup_module.kept_snapshots(names)
+        # 14 days: the two days of each of the last seven months. 12 months: their last runs.
+        daily = set(sorted(names)[-14:])
+        assert kept == daily | set(newest_of_month[-12:])
+        assert newest_of_month[-13] not in kept
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            ("2026-10-17T235959Z", "2026-10-18T000000Z"),  # one second apart, two UTC days
+            ("2026-10-31T235959Z", "2026-11-01T000000Z"),  # two months
+            ("2026-12-31T235959Z", "2027-01-01T000000Z"),  # two years
+        ],
+    )
+    def test_a_day_ends_at_midnight_utc(self, before: str, after: str) -> None:
+        later = [stamp(datetime(2027, 2, 1, tzinfo=UTC) + timedelta(days=n)) for n in range(13)]
+        kept = backup_module.kept_snapshots([before, after, *later])
+        assert after in kept  # the fourteenth most recent day
+        # The fifteenth day goes unless it is the newest of its month.
+        assert (before in kept) == (before[:7] != after[:7])
+
+    def test_fewer_snapshots_than_the_limits_are_all_kept(self) -> None:
+        names = {"2026-10-17T143005Z", "2026-09-01T000000Z", "2025-01-01T000000Z"}
+        assert backup_module.kept_snapshots(names) == names
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "2026-02-30T000000Z",  # no such day
+            "2026-10-17T246000Z",  # no such hour
+            "2026-13-01T000000Z",
+            "2026-10-17T143005Z\n",  # lesson 4: a trailing newline
+            "2026-10-17T143005z",
+            "2026-10-17T143005Z.removing",
+            "notes",
+        ],
+    )
+    def test_a_name_the_backup_never_writes_is_not_a_snapshot(self, name: str) -> None:
+        assert backup_module.snapshot_time(name) is None
+        assert backup_module.kept_snapshots([name]) == set()
+
+    def test_a_snapshot_name_gives_its_utc_time(self) -> None:
+        assert backup_module.snapshot_time("2026-10-17T143005Z") == START
+
+
+class TestRetention:
+    """``run_backup`` removes, after a run that copied everything, the complete snapshots that
+    ``kept_snapshots`` does not keep, and only those."""
+
+    def old_snapshots(self, target: Path, count: int = 20) -> list[str]:
+        """``count`` complete snapshots, one a day, the newest a day before ``START``."""
+        names = [stamp(START - timedelta(days=n + 1)) for n in range(count)]
+        for name in names:
+            fake_snapshot(target, name)
+        return names
+
+    def test_older_snapshots_are_removed_and_the_rest_kept_whole(
+        self, vault: Path, target: Path
+    ) -> None:
+        old = self.old_snapshots(target, 40)
+        result = backup(vault, target)
+        assert result.pruned
+        expected = backup_module.kept_snapshots([*old, result.snapshot])
+        assert result.snapshot in expected
+        assert snapshot_names(target) == expected
+        assert result.removed == len(old) + 1 - len(expected)
+        assert (result.not_removed, result.foreign, result.problems) == (0, 0, 0)
+        for name in expected:
+            assert (target / "snapshots" / name / "vault.db").is_file()
+        assert len(BlobStore(target / "blobs").scan().blobs) == len(DOCUMENTS)  # never pruned
+        assert "Older snapshots removed: " in "\n".join(cli.report(result))
+
+    def test_a_second_run_on_the_same_day_replaces_the_first(
+        self, vault: Path, target: Path
+    ) -> None:
+        now = clock()
+        first = backup(vault, target, now=now)
+        second = backup(vault, target, now=now)
+        assert snapshot_names(target) == {second.snapshot}
+        assert (first.removed, second.removed) == (0, 1)
+
+    def test_the_snapshot_just_written_is_kept_even_if_others_are_newer(
+        self, vault: Path, target: Path
+    ) -> None:
+        # Twenty newer days (a clock that was ahead), so the new snapshot is not among the 14.
+        newer = [stamp(START + timedelta(days=n + 1)) for n in range(20)]
+        for name in newer:
+            fake_snapshot(target, name)
+        result = backup(vault, target)
+        assert result.snapshot not in backup_module.kept_snapshots([*newer, result.snapshot])
+        assert (target / "snapshots" / result.snapshot / "vault.db").is_file()
+        assert snapshot_names(target) == backup_module.kept_snapshots(newer) | {result.snapshot}
+
+    def test_entries_that_are_not_snapshots_are_left_alone(self, vault: Path, target: Path) -> None:
+        self.old_snapshots(target)
+        foreign = ["2026-02-30T000000Z", "2026-01-01T000000Z.bak", "notes", "2026-01-01t000000z"]
+        for name in foreign:
+            fake_snapshot(target, name)
+        (target / "snapshots" / "2026-01-02T000000Z").write_text("a file named like a snapshot")
+        incomplete = fake_snapshot(target, "2026-01-03T000000Z", complete=False)
+        foreign_files = {
+            name: files_below(target / "snapshots" / name) for name in [*foreign, incomplete.name]
+        }
+        result = backup(vault, target)
+        assert result.removed > 0
+        assert result.foreign == len(foreign) + 1
+        assert result.incomplete == 1
+        names = snapshot_names(target)
+        assert {*foreign, "2026-01-02T000000Z", incomplete.name} <= names
+        for name, files in foreign_files.items():
+            assert files_below(target / "snapshots" / name) == files
+        assert "not snapshots: 5" in "\n".join(cli.report(result))
+
+    def test_a_link_in_place_of_a_snapshot_is_never_followed(
+        self, vault: Path, target: Path, tmp_path: Path
+    ) -> None:
+        self.old_snapshots(target)
+        outside = tmp_path / "outside-folder"
+        outside.mkdir()
+        for file in ("vault.db", "config.toml"):
+            (outside / file).write_text("not a backup")
+            (outside / file).chmod(0o444)
+        old_name = "2025-01-01T000000Z"  # old enough to be removed if it were a snapshot
+        link(outside, target / "snapshots" / old_name)
+        removing = link(outside, target / "snapshots" / "2025-01-02T000000Z.removing")
+        result = backup(vault, target)
+        assert result.foreign == 2
+        assert (target / "snapshots" / old_name).is_symlink()
+        assert removing.is_symlink()
+        assert sorted(p.name for p in outside.iterdir()) == ["config.toml", "vault.db"]
+        assert mode_of(outside / "vault.db") == 0o444
+
+    def test_a_snapshot_holding_something_else_is_kept_whole(
+        self, vault: Path, target: Path
+    ) -> None:
+        (oldest, *_) = reversed(self.old_snapshots(target))
+        (target / "snapshots" / oldest / "my-notes.txt").write_text("the owner's own file")
+        result = backup(vault, target)
+        assert result.not_removed == 1
+        assert {"vault.db", "my-notes.txt"} <= {
+            p.name for p in (target / "snapshots" / oldest).iterdir()
+        }
+        assert "could not be removed: 1" in "\n".join(cli.report(result))
+
+    @pytest.mark.parametrize("folder_name", ["2025-01-01T000000Z", "2025-01-01T000000Z.removing"])
+    def test_a_file_with_another_name_is_never_made_writable_or_removed(
+        self, target: Path, tmp_path: Path, folder_name: str
+    ) -> None:
+        # The seal already refuses a whole run over a hard link in a snapshot; removal checks
+        # again on its own, since that is the step that would make the file writable.
+        folder = fake_snapshot(target, folder_name)
+        outside = tmp_path / "outside-copy"
+        os.link(folder / "vault.db", outside)
+        if folder_name.endswith(".removing"):
+            assert not backup_module._clear(folder)
+        else:
+            assert not backup_module._remove_snapshot(folder)
+        assert (folder / "vault.db").is_file()
+        assert mode_of(outside) == 0o444
+        assert os.lstat(outside).st_nlink == 2
+
+    def test_a_failed_run_removes_nothing(self, vault: Path, target: Path) -> None:
+        old = self.old_snapshots(target)
+        with (
+            mock.patch.object(backup_module, "publish_new", side_effect=OSError(5, "I/O error")),
+            pytest.raises(OSError, match="I/O error"),
+        ):
+            backup(vault, target)
+        assert snapshot_names(target) == set(old)
+
+    def test_a_run_with_a_problem_removes_nothing(self, vault: Path, target: Path) -> None:
+        old = self.old_snapshots(target)
+        store = BlobStore(vault / "blobs")
+        assert store.delete(sha(DOCUMENTS["notes.md"]))  # the snapshot lists it; it is lost
+        result = backup(vault, target)
+        assert (result.missing, result.pruned, result.removed) == (1, False, 0)
+        assert snapshot_names(target) == {*old, result.snapshot}
+        assert "No older snapshot was removed" in "\n".join(cli.report(result))
+
+    def test_a_rename_that_fails_leaves_the_snapshot_whole(self, vault: Path, target: Path) -> None:
+        old = self.old_snapshots(target)
+        with mock.patch.object(Path, "rename", side_effect=PermissionError(13, "in use")):
+            result = backup(vault, target)
+        assert result.removed == 0
+        assert result.not_removed == len(old) + 1 - len(
+            backup_module.kept_snapshots([*old, result.snapshot])
+        )
+        assert snapshot_names(target) == {*old, result.snapshot}
+
+    def test_a_delete_that_fails_leaves_no_snapshot_and_the_next_run_finishes(
+        self, vault: Path, target: Path
+    ) -> None:
+        (oldest, *_) = reversed(self.old_snapshots(target))
+        real_unlink = Path.unlink
+
+        def unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.parent.name == oldest + ".removing" and self.name == "vault.db":
+                raise PermissionError(13, "in use")
+            real_unlink(self, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", unlink):
+            result = backup(vault, target)
+        assert result.not_removed == 1
+        removing = target / "snapshots" / (oldest + ".removing")
+        assert removing.is_dir()
+        assert not (target / "snapshots" / oldest).exists()
+        assert is_read_only(removing / "vault.db")  # made read-only again after the failure
+        # Never a snapshot: not restored, sealed or counted as incomplete.
+        assert restore_module.find_snapshot(target).name == result.snapshot
+        with pytest.raises(restore_module.RestoreError):
+            restore_module.find_snapshot(removing)
+        assert result.incomplete == 0
+        again = backup(vault, target, now=clock(START + timedelta(days=1)))
+        assert again.cleaned == 1
+        assert again.not_removed == 0
+        assert not removing.exists()
+
+    def test_a_kill_after_the_rename_is_finished_by_the_next_run(
+        self, vault: Path, target: Path
+    ) -> None:
+        (oldest, *_) = reversed(self.old_snapshots(target))
+        with (
+            mock.patch.object(backup_module, "_clear", side_effect=_Killed),
+            pytest.raises(_Killed),
+        ):
+            backup(vault, target)
+        removing = target / "snapshots" / (oldest + ".removing")
+        assert (removing / "vault.db").is_file()
+        assert not (target / "snapshots" / oldest).exists()
+        again = backup(vault, target, now=clock(START + timedelta(days=1)))
+        assert again.cleaned == 1
+        assert not removing.exists()
+
+    def test_a_removing_folder_holding_something_else_is_left(
+        self, vault: Path, target: Path
+    ) -> None:
+        removing = fake_snapshot(target, "2025-01-01T000000Z.removing")
+        (removing / "my-notes.txt").write_text("the owner's own file")
+        result = backup(vault, target)
+        assert result.not_removed == 1
+        assert (removing / "my-notes.txt").is_file()
+        assert result.foreign == 0
+
+    def test_a_name_taken_by_an_unfinished_removal_keeps_the_snapshot_whole(
+        self, vault: Path, target: Path
+    ) -> None:
+        (oldest, *_) = reversed(self.old_snapshots(target))
+        stuck = fake_snapshot(target, oldest + ".removing")
+        (stuck / "my-notes.txt").write_text("the owner's own file")
+        result = backup(vault, target)
+        assert result.not_removed == 2  # the stuck removal, and the snapshot it blocks
+        assert (target / "snapshots" / oldest / "vault.db").is_file()
+        assert (stuck / "my-notes.txt").is_file()
+
+    def test_a_folder_that_cannot_be_removed_at_the_end_is_left_for_the_next_run(
+        self, vault: Path, target: Path
+    ) -> None:
+        (oldest, *_) = reversed(self.old_snapshots(target))
+        real_rmdir = Path.rmdir
+
+        def rmdir(self: Path) -> None:
+            if self.name == oldest + ".removing":
+                raise PermissionError(13, "in use")
+            real_rmdir(self)
+
+        with mock.patch.object(Path, "rmdir", rmdir):
+            result = backup(vault, target)
+        assert result.not_removed == 1
+        removing = target / "snapshots" / (oldest + ".removing")
+        assert list(removing.iterdir()) == []
+        again = backup(vault, target, now=clock(START + timedelta(days=1)))
+        assert (again.cleaned, again.not_removed) == (1, 0)
+        assert not removing.exists()
+
+    def test_a_folder_that_cannot_be_listed_or_is_gone_is_not_removed(self, target: Path) -> None:
+        folder = fake_snapshot(target, "2025-01-01T000000Z")
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError(13, "denied")):
+            assert not backup_module._remove_snapshot(folder)
+            assert not backup_module._clear(folder)
+        assert (folder / "vault.db").is_file()
+        assert not backup_module._clear(target / "snapshots" / "2025-01-02T000000Z.removing")
