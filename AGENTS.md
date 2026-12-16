@@ -7,7 +7,7 @@ A local-first personal document library that acts as external memory for AI: imp
 ## Hard rules
 
 - Never commit private data: documents, extracted text, OCR output, embeddings, private eval questions, vault databases, API keys, logs containing document content, or local config. Tests and CI use synthetic data only.
-- Never push to `main` and never merge a pull request. Work on a branch and open a PR; the owner merges.
+- Never push to `main`. Work on a branch and open a PR. Claude Code merges a PR only when every condition of the merge rule below holds; anything else waits for the owner.
 - No major architectural change without first explaining the reason to the owner. Record decisions as ADRs in `docs/decisions/`. An Accepted ADR is changed only by a new ADR that supersedes it.
 - Hardware benchmarks and hardware-dependent technology choices run only on the owner's Windows PC.
 - Permissive licences only (no GPL or AGPL). See CONTRIBUTING.md.
@@ -24,9 +24,14 @@ A local-first personal document library that acts as external memory for AI: imp
 1. Claude Code implements one focused change on a branch.
 2. Tests, linting, type checking, security checks and CI must pass.
 3. The PR description covers what changed, why, architectural decisions, files and components affected, and how it was tested, so a reviewer needs no chat history.
-4. The owner has OpenAI Codex independently review the PR before merge. Reviews run automatically or when someone comments `@codex review` on the PR.
-5. Review findings are evaluated on their merits and sorted into four categories (see `CLAUDE.md`): valid and fixed now; valid but the proposed fix is changed; valid but outside the PR's scope, which becomes a follow-up issue; not valid, with an explanation. Suggestions are never accepted automatically. One Codex pass is addressed at a time, and the owner decides whether another is needed. There is no automatic review loop.
-6. The owner merges, and only after explicitly approving. Claude Code never merges.
+4. OpenAI Codex independently reviews the PR before merge. Claude Code requests each review by commenting `@codex review` on the PR once CI is green; the owner may request one too.
+5. Review findings are evaluated on their merits and sorted into four categories (see `CLAUDE.md`): valid and fixed now; valid but the proposed fix is changed; valid but outside the PR's scope, which becomes a follow-up issue; not valid, with an explanation. Suggestions are never accepted automatically. One Codex pass is addressed at a time. After a pass is addressed and CI is green again, Claude Code requests the next pass, until Codex reports no issues on the PR's current head commit. After five passes on one PR without a clean review, Claude Code stops requesting reviews and reports to the owner, who decides how to continue.
+6. Merge rule (the owner delegated merging on 2026-12-16 and can withdraw it at any time). Claude Code merges a PR with a merge commit only when all of these hold:
+   - Codex's latest review is of the PR's current head commit and reports no issues (its review state records that commit with no findings). A head commit Codex has not reviewed, such as a merge of `main` into the branch, needs a new review first.
+   - Every CI check on that head commit has passed, on Linux and Windows.
+   - GitHub reports the PR as mergeable, with no conflict and no unresolved review thread.
+   - The PR needs no decision of the owner. These always wait for the owner, who merges them: a new or superseding ADR or another architectural change; a new runtime dependency or a licence exception; any change to how private data is stored, logged or sent off the machine; any change to CI, `scripts/check_repo_safety.py`, the pre-commit hooks, the PR template or these rules; and a PR the owner has asked to see before merge.
+   The owner can still merge, close or hold any PR, and a comment from the owner on a PR overrides this rule for that PR.
 7. After a major phase, Codex may audit the whole phase against `docs/architecture.md` and the ADRs.
 
 Docs, ADRs, tests, `AGENTS.md` and `CLAUDE.md` are updated in the same PR as the change, so the intended behaviour is understandable without any conversation history.
@@ -62,6 +67,7 @@ Report these as P0 or P1:
 - Logging document text, or treating document text as instructions to the application or to an AI model.
 - GPL, AGPL or unlicensed dependencies (see the licence policy in CONTRIBUTING.md).
 - An architectural change without an ADR in `docs/decisions/`.
+- A merge by Claude Code that the merge rule in the review process does not allow, or a change to that rule outside a PR the owner merges.
 - Changes that weaken CI, `scripts/check_repo_safety.py`, or the pre-commit hooks: loosened rules, skipped or disabled tests, removed checks, raised size limits, widened allowed paths, or hooks made optional.
 
 ### Process checks
