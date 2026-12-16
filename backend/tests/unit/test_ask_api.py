@@ -479,9 +479,23 @@ def test_the_default_route_to_anthropic_without_a_key_is_a_provider_error_with_n
 
         return refused
 
-    # Connecting and resolving are refused; the test client itself opens no socket.
-    monkeypatch.setattr(socket.socket, "connect", refuse("connect"))
-    monkeypatch.setattr(socket.socket, "connect_ex", refuse("connect_ex"))
+    def refuse_outside(what: str, original: Callable[..., Any]) -> Callable[..., Any]:
+        def checked(sock: socket.socket, address: Any, *args: object) -> Any:
+            # Windows' event loop wakes itself through a socket pair joined over the
+            # loopback address (asyncio's proactor and socket.socketpair's fallback).
+            host = address[0] if isinstance(address, tuple) else None
+            if sock.family in (socket.AF_INET, socket.AF_INET6) and host in ("127.0.0.1", "::1"):
+                return original(sock, address, *args)
+            attempts.append(what)
+            raise OSError("network access refused by the test")
+
+        return checked
+
+    # Resolving any name and connecting anywhere but the loopback address are refused.
+    monkeypatch.setattr(socket.socket, "connect", refuse_outside("connect", socket.socket.connect))
+    monkeypatch.setattr(
+        socket.socket, "connect_ex", refuse_outside("connect_ex", socket.socket.connect_ex)
+    )
     for name in ("create_connection", "getaddrinfo", "gethostbyname"):
         monkeypatch.setattr(socket, name, refuse(name))
     found = asked(client)
