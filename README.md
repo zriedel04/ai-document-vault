@@ -106,7 +106,7 @@ Only one spike has been run: [Spike 01, sqlite-vec](docs/spikes/01-sqlite-vec.md
 
 The extension loaded, and its exact search gave the same ranked ten neighbours as a plain-Python search on 5 of 5 probe queries. Latency grows about linearly with the number of vectors. That run used SQLite's rollback journal rather than the WAL mode the app uses, so the insert rates are to be measured again; the search figures are not expected to change. The recommended conclusion (keep ADR 0004; exact search slows past roughly 100k chunks, sooner than the plan estimated) is awaiting the owner's confirmation. How spikes are run and recorded: [`docs/spikes/`](docs/spikes/README.md).
 
-The retrieval evaluation (`python -m vault.eval`) runs on the public set in CI, but has no meaningful score yet: keyword search with each question as typed requires every word to match, so Recall@10, MRR and Hit@1 are all 0. CI therefore only checks that it runs; a minimum score comes with hybrid retrieval in Phase 4.
+The retrieval evaluation (`python -m vault.eval`) runs on the public set in CI. By default it measures the Search page's keyword search, which with each question as typed requires every word to match, so Recall@10, MRR and Hit@1 are all 0. `--search ask` measures Ask the Vault's ranking, which takes any word of the question: on the 32 public questions it can score today it gives Recall@10 0.969, MRR 0.639 and Hit@1 0.667 (6 find-the-document questions). CI only checks that the default mode runs; a minimum score comes with hybrid retrieval in Phase 4.
 
 ## Quick start
 
