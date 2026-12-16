@@ -1,9 +1,12 @@
-"""Measure retrieval: ``python -m vault.eval [--corpus FOLDER] [--questions FILE] [--json FILE]``.
+"""Measure retrieval: ``python -m vault.eval [--search keyword|ask] [--corpus FOLDER]
+[--questions FILE] [--json FILE]``.
 
 By default it runs the public eval set (``eval/public/questions.yaml``) against the synthetic demo
 corpus (``demo/corpus/``, through its ``manifest.json``); ``--corpus`` and ``--questions`` point
 it at another corpus and eval file in the same formats, such as the owner's own, kept outside the
-repository. What it runs and how it scores is in :mod:`vault.retrieval.evaluation`.
+repository. ``--search`` picks what is measured: ``keyword`` (the default) is the Search page's
+search, which requires every term; ``ask`` is Ask the Vault's ranking, which takes any term. What
+it runs and how it scores is in :mod:`vault.retrieval.evaluation`.
 
 The output is numbers and counts only, on the console and in the ``--json`` report: never a
 question, an id, a path, a folder or document text, so a run on private files can be shown or
@@ -30,6 +33,7 @@ from vault_spikes.__main__ import libraries_silenced
 from vault_spikes.errors import OwnMessage
 
 from vault.backup import FixedErrorParser
+from vault.core.config import RetrievalSettings
 from vault.retrieval import evaluation
 from vault.retrieval.evaluation import EvalError, Evaluation
 from vault.storage.layout import VaultPathError
@@ -46,6 +50,13 @@ def parser() -> argparse.ArgumentParser:
         prog="python -m vault.eval",
         description="Score keyword search on an eval set: Recall@10, MRR and Hit@1.",
         allow_abbrev=False,
+    )
+    command.add_argument(
+        "--search",
+        choices=evaluation.MODES,
+        default=evaluation.KEYWORD,
+        help="keyword: the Search page's search (every term, the default); "
+        "ask: Ask the Vault's ranking (any term)",
     )
     command.add_argument(
         "--corpus",
@@ -83,9 +94,14 @@ def report(result: Evaluation) -> list[str]:
         if s.hit_at_1 is not None
         else "no find-the-document question was scored"
     )
+    per_document = (
+        "one result per document"
+        if result.search == evaluation.KEYWORD
+        else f"up to {RetrievalSettings().max_chunks_per_document} chunks per document, any term"
+    )
     return [
         f"Retrieval evaluation: {result.search} search, chunker {result.chunker}, "
-        f"top {result.k}, one result per document, text fallback {result.text_fallback_encoding}",
+        f"top {result.k}, {per_document}, text fallback {result.text_fallback_encoding}",
         f"Documents listed: {d.listed}",
         f"  indexed: {d.indexed} ({d.chunks} chunks)",
         f"  exact duplicates of another listed file, stored once: {d.duplicates}",
@@ -139,7 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with libraries_silenced():
             if args.json is not None:
                 _check_destination(args.json)
-            result = evaluation.evaluate(args.corpus, args.questions)
+            result = evaluation.evaluate(args.corpus, args.questions, mode=args.search)
             for line in report(result):
                 print(line)
             if args.json is not None:

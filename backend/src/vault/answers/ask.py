@@ -4,7 +4,8 @@ ADRs 0009, 0010 and 0011). No HTTP route and no screen yet; :func:`ask` is what 
 The steps, each one a module that already exists:
 
 1. **Question.** Text with a character other than white space, at most
-   :data:`MAX_QUESTION_CHARS` characters and :data:`MAX_QUESTION_TERMS` terms, which SQLite can
+   :data:`~vault.retrieval.answer_ranking.MAX_QUESTION_CHARS` characters and
+   :data:`~vault.retrieval.answer_ranking.MAX_QUESTION_TERMS` terms, which SQLite can
    store. Anything else is :attr:`AskFailure.INVALID_QUESTION`.
 2. **Route.** :func:`vault.ai.routing.route` for :attr:`Task.ANSWER`, or :attr:`Task.ANSWER_DEEP`
    with ``deep``, or the Ask screen's per-question ``override``; then the provider is created
@@ -20,6 +21,8 @@ The steps, each one a module that already exists:
    (ADR 0013 is Proposed) without another change, and then the per-document cap
    (``max_chunks_per_document``). The chunks of the hits and their neighbours (up to
    ``context_neighbor_chunks`` on each side, same version) are loaded with the documents' names.
+   The match and the ranking up to the cap are :mod:`vault.retrieval.answer_ranking`, which the
+   retrieval evaluation measures too (``python -m vault.eval --search ask``).
 4. **Packing** (steps 6 and 7): :func:`vault.retrieval.packing.pack` into
    ``context_budget_tokens``.
 5. **Egress gate** (section 10, ADR 0010), for every provider except those that send nothing
@@ -102,8 +105,14 @@ from vault.core.config import RetrievalSettings, Settings
 from vault.core.logging import log_event, metric
 from vault.db.engine import DatabaseError, read_snapshot
 from vault.db.schema import chunks
-from vault.retrieval.fusion import FusionError, Hit, cap_per_document, fuse
-from vault.retrieval.keyword import QueryError, build_match, rank_chunks
+from vault.retrieval.answer_ranking import (
+    MAX_QUESTION_CHARS,
+    MAX_QUESTION_TERMS,
+    question_match,
+    rank_for_answer,
+)
+from vault.retrieval.fusion import FusionError, Hit
+from vault.retrieval.keyword import QueryError
 from vault.retrieval.packing import (
     ContextChunk,
     PackedContext,
@@ -115,9 +124,6 @@ from vault.retrieval.packing import (
 
 logger = logging.getLogger(__name__)
 
-# Far above a typed question, and the bound on the work one question asks of the index.
-MAX_QUESTION_CHARS: Final = 2000
-MAX_QUESTION_TERMS: Final = 64
 # The answer's output budget. The plan names none; a cited answer of the plan's size (about 600
 # tokens of text, plus a quote per segment and the JSON around them) fits several times over.
 ANSWER_MAX_OUTPUT_TOKENS: Final = 4096
@@ -315,9 +321,7 @@ def _load_chunks(
 
 def _retrieve(engine: Engine, settings: RetrievalSettings, match: str) -> PackedContext:
     with read_snapshot(engine) as connection:
-        ranked = rank_chunks(connection, match, settings.keyword_candidates)
-        keyword = [Hit(chunk.chunk_id, chunk.document_id) for chunk in ranked]
-        capped = cap_per_document(fuse(keyword, (), settings), settings)
+        ranked, capped = rank_for_answer(connection, match, settings)
         titles: dict[str, str] = {}
         for chunk in ranked:
             name = chunk.name if isinstance(chunk.name, str) and chunk.name.strip() else UNTITLED
@@ -387,9 +391,7 @@ def ask(
         raise _fail(AskFailure.INVALID_QUESTION, task)
     try:
         # None: the question has no letter or digit, so nothing can match it.
-        match = build_match(
-            question, any_term=True, max_chars=MAX_QUESTION_CHARS, max_terms=MAX_QUESTION_TERMS
-        )
+        match = question_match(question)
     except QueryError:
         raise _fail(AskFailure.INVALID_QUESTION, task) from None
 

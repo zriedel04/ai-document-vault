@@ -44,8 +44,6 @@ from vault.ai.routing import PROVIDER_NAMES, ModelChoice
 from vault.ai.usage import LedgerError
 from vault.answers import ask as ask_module
 from vault.answers.ask import (
-    MAX_QUESTION_CHARS,
-    MAX_QUESTION_TERMS,
     AskFailedError,
     AskFailure,
     AskResult,
@@ -72,6 +70,8 @@ from vault.db.schema import (
     labels,
 )
 from vault.ingest.chunking.structural_v1 import CHUNKER_VERSION, chunk_pages
+from vault.retrieval import answer_ranking
+from vault.retrieval.answer_ranking import MAX_QUESTION_CHARS, MAX_QUESTION_TERMS
 from vault.retrieval.keyword import build_match
 
 SYLLABUS_TITLE = "CSE485-Syllabus-Quillfeather.pdf"
@@ -600,7 +600,7 @@ def test_a_database_error_does_not_repeat_the_question(
     def broken(*_args: object, **_kwargs: object) -> None:
         raise sqlite3.OperationalError(f"no such table near {QUESTION}")
 
-    monkeypatch.setattr(ask_module, "rank_chunks", broken)
+    monkeypatch.setattr(answer_ranking, "rank_chunks", broken)
     spy = Spy()
     with pytest.raises(AskFailedError) as raised:
         run(engine, spy)
