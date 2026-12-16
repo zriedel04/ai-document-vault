@@ -13,6 +13,7 @@ import { Import } from "./pages/Import";
 import { NotFound } from "./pages/NotFound";
 import { Placeholder } from "./pages/Placeholder";
 import { Search } from "./pages/Search";
+import { Usage } from "./pages/Usage";
 import { Shell } from "./Shell";
 
 /** The route table. Pass a memory history in tests; the browser's history is the default. */
@@ -46,7 +47,12 @@ export function createAppRouter(history?: RouterHistory) {
     path: "/search",
     component: Search,
   });
-  const built = new Set(["/", "/documents", "/import", "/search"]);
+  const usage = createRoute({
+    getParentRoute: () => root,
+    path: "/usage",
+    component: Usage,
+  });
+  const built = new Set(["/", "/documents", "/import", "/search", "/usage"]);
   const sections = NAV_ITEMS.filter((item) => !built.has(item.path)).map((item) =>
     createRoute({
       getParentRoute: () => root,
@@ -61,6 +67,7 @@ export function createAppRouter(history?: RouterHistory) {
       documentDetail,
       upload,
       search,
+      usage,
       ...sections,
     ]),
     history,
