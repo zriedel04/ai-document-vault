@@ -91,7 +91,7 @@ This project is built with AI coding tools, openly, under a fixed process ([`AGE
 1. **Claude Code implements** one focused change on a branch and opens a pull request that a reviewer can follow without the chat history.
 2. Tests, linting, type checks, the safety check and CI must pass.
 3. **OpenAI Codex reviews** the pull request independently. Each finding is checked on its merits and sorted: fixed now, fixed a better way, out of scope (a follow-up issue), or not valid (with evidence). Nothing is applied blindly.
-4. **The owner merges**, only after explicitly approving. No AI tool pushes to `main` or merges.
+4. **Merging.** Review repeats until Codex reports no issues on the latest commit. Claude Code then merges routine PRs under a written merge rule (CI green on Linux and Windows, no conflict, Codex clean on that exact commit); the owner delegated this and keeps every PR that changes the architecture, adds a dependency, touches private-data handling, or changes CI, the safety check or the rules themselves. No AI tool pushes to `main`.
 
 When a kind of mistake comes up in review more than once, it is recorded in the [Lessons from review](CLAUDE.md#lessons-from-review) list in `CLAUDE.md` (eleven entries so far, such as "fix the class, not the instance" and "assume the bypass"), so that later changes are checked against it before they are pushed.
 
