@@ -240,8 +240,11 @@ class SourceBlock:
     """One retrieved passage, labelled for the model (``S1``...). ``text`` is untrusted data.
 
     ``title`` is the document's title as the library shows it and ``page_start``/``page_end`` its
-    page range (both or neither: a TXT has no pages). No database id: the server keeps the map
-    from label to chunk (ADR 0011).
+    page range (both or neither: a TXT has no pages). ``section`` is the passage's section path,
+    the headings above it from the outermost in, each text that is not blank (empty when the
+    passage sits under no heading), so a passage that continues a section keeps the heading it
+    needs to be read (plan section 8, step 7). No database id: the server keeps the map from label
+    to chunk (ADR 0011).
     """
 
     label: str
@@ -249,6 +252,7 @@ class SourceBlock:
     text: str = field(repr=False)
     page_start: int | None = None
     page_end: int | None = None
+    section: tuple[str, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.label, str) or not re.fullmatch(r"S[1-9][0-9]{0,3}", self.label):
@@ -256,6 +260,11 @@ class SourceBlock:
             raise ValueError(msg)
         _text(self.title, "a source's title")
         _text(self.text, "a source's text")
+        if not isinstance(self.section, tuple):
+            msg = "a source's section must be a tuple of headings"
+            raise ValueError(msg)
+        for heading in self.section:
+            _text(heading, "a source's section heading")
         if (self.page_start is None) != (self.page_end is None):
             msg = "a source has both page_start and page_end, or neither"
             raise ValueError(msg)

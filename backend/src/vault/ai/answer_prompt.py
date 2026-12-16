@@ -3,10 +3,10 @@
 :func:`build_answer_request` turns the owner's question and the retrieved passages
 (:class:`SourceBlock`, labelled ``S1`` to ``Sn`` in order) into an :class:`LLMRequest` for
 :attr:`Task.ANSWER` (or :attr:`Task.ANSWER_DEEP`), and returns it with the id of the prompt it
-used (``answer.v1``), which is stored with the result. It is pure: no network, no database, no
+used (``answer.v2``), which is stored with the result. It is pure: no network, no database, no
 logging, no clock. The request holds:
 
-- ``system``: the text of ``prompts/answer.v1.md`` exactly, the same for every question, so a
+- ``system``: the text of ``prompts/answer.v2.md`` exactly, the same for every question, so a
   provider's prompt cache can reuse it (it sits first in every request). The rules live only
   there (ADR 0010, structural separation).
 - ``messages``: one user message, the question as typed.
@@ -15,8 +15,10 @@ logging, no clock. The request holds:
 - ``output_schema``: the cited-answer schema (``vault.ai.answer.ANSWER_SCHEMA``, ADR 0011).
 
 :func:`render_user_turn` is the one text form of the request's user turn, which an adapter sends
-after the system prompt: a ``<sources>`` block of ``<source id="S3" doc="..." page="4">``
-elements, then a ``<question>`` block. It is a function of the request alone, so every adapter
+after the system prompt: a ``<sources>`` block of ``<source id="S3" doc="..." page="4"
+section="...">`` elements (``page`` and ``section`` left out when there are none; ``section``
+joins the headings with :data:`SECTION_SEPARATOR`), then a ``<question>`` block. It is a
+function of the request alone, so every adapter
 writes the same bytes and a test can see them.
 
 **Escaping.** Source text, titles and the question are untrusted (a document may hold text written
@@ -54,7 +56,7 @@ from vault.ai.answer import ANSWER_SCHEMA
 from vault.ai.prompts import load_prompt
 from vault.ai.providers.base import Effort, LLMRequest, Message, Role, SourceBlock, Task
 
-ANSWER_PROMPT_ID: Final = "answer.v1"
+ANSWER_PROMPT_ID: Final = "answer.v2"
 # The tasks the answer prompt serves (plan section 9: the default answer and "Deep answer").
 ANSWER_TASKS: Final = frozenset({Task.ANSWER, Task.ANSWER_DEEP})
 
@@ -65,6 +67,9 @@ LOOKALIKES: Final = frozenset(
     "\u2329\u232a\u276c\u276d\u2770\u2771\u27e8\u27e9\u27ea\u27eb\u2991\u2992\u29fc\u29fd"
     "\u3008\u3009\u300a\u300b\ufe3d\ufe3e\ufe3f\ufe40\ufe60\ufe64\ufe65\uff06\uff1c\uff1e"
 )
+# Joins the headings of a section path in the ``section`` attribute. A heading that holds the
+# separator character writes it as a character reference, so the joins stay unambiguous.
+SECTION_SEPARATOR: Final = " \u203a "
 # Characters that normalise (NFKC) to ``"``: only the full-width quotation mark.
 QUOTE_LOOKALIKES: Final = frozenset("\uff02")
 
@@ -124,12 +129,19 @@ def _pages(source: SourceBlock) -> str | None:
     return f"{source.page_start}-{source.page_end}"
 
 
+def _heading(heading: str) -> str:
+    return escape_attribute(heading).replace("\u203a", _reference("\u203a"))
+
+
 def render_source(source: SourceBlock) -> str:
-    """One ``<source id="S3" doc="..." page="4">`` element; ``page`` is left out without pages."""
+    """One ``<source id="S3" doc="..." page="4" section="...">`` element; ``page`` is left out
+    without pages and ``section`` without headings."""
     attributes = f'id="{escape_attribute(source.label)}" doc="{escape_attribute(source.title)}"'
     pages = _pages(source)
     if pages is not None:
         attributes += f' page="{escape_attribute(pages)}"'
+    if source.section:
+        attributes += f' section="{SECTION_SEPARATOR.join(map(_heading, source.section))}"'
     return f"<source {attributes}>\n{escape_text(source.text)}\n</source>"
 
 
@@ -189,6 +201,8 @@ def build_answer_request(
     _unicode(message.content, "the question")
     for item in items:
         _unicode(item.title, "a source's title")
+        for heading in item.section:
+            _unicode(heading, "a source's section heading")
         _unicode(item.text, "a source's text")
     prompt = load_prompt(ANSWER_PROMPT_ID)
     request = LLMRequest(

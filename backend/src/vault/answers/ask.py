@@ -218,7 +218,7 @@ class AskResult:
     task: Task
     provider: str
     model: str
-    # The prompt the request was built from (``answer.v1``), to store with the result.
+    # The prompt the request was built from (``answer.v2``), to store with the result.
     prompt_id: str | None
     # Every source sent, S1 first. Empty when no model was called.
     sources: tuple[AskSource, ...]
@@ -461,7 +461,14 @@ def ask(
     labels = [f"S{number}" for number in range(1, len(packed) + 1)]
     try:
         blocks = [
-            SourceBlock(label, s.title, s.text, s.page_start, s.page_end)
+            SourceBlock(
+                label,
+                s.title,
+                s.text,
+                s.page_start,
+                s.page_end,
+                tuple(heading for heading in s.section_path if heading.strip()),
+            )
             for label, s in zip(labels, packed, strict=True)
         ]
         sent = SourceMap(

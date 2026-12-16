@@ -26,6 +26,7 @@ from tests.unit.test_documents_schema import (
     version_row,
 )
 from vault.ai import egress
+from vault.ai.answer_prompt import render_user_turn
 from vault.ai.egress import EgressDecision, EgressMode, Withheld
 from vault.ai.providers.base import (
     ErrorKind,
@@ -270,7 +271,7 @@ def test_a_question_is_answered_with_validated_citations_and_one_usage_row(engin
 
     assert result.outcome is Outcome.ANSWERED
     assert (result.task, result.provider, result.model) == (Task.ANSWER, "fake", "fake-answer")
-    assert result.prompt_id == "answer.v1"
+    assert result.prompt_id == "answer.v2"
     assert [source.label for source in result.sources] == ["S1", "S2"]
     assert {source.document_id for source in result.sources} == {syllabus, notes}
     assert all(source.cited for source in result.sources)
@@ -714,6 +715,17 @@ def test_the_per_document_cap_applies_to_the_keyword_list(engine: Engine) -> Non
         config=settings(max_chunks_per_document=2, context_neighbor_chunks=0),
     )
     assert sum(len(source.chunk_ids) for source in result.sources) == 2
+
+
+def test_each_source_is_sent_with_its_section_path(engine: Engine) -> None:
+    add_document(engine, SYLLABUS_TITLE, SYLLABUS, section=SECTION)
+    add_document(engine, NOTES_TITLE, NOTES)
+    spy = Spy()
+    run(engine, spy)
+    sections = {source.title: source.section for source in spy.requests[0].sources}
+    assert sections == {SYLLABUS_TITLE: (SECTION,), NOTES_TITLE: ()}
+    turn = render_user_turn(spy.requests[0])
+    assert f'section="{SECTION}"' in turn
 
 
 def test_a_document_without_a_name_is_sent_as_untitled(engine: Engine) -> None:
