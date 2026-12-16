@@ -817,6 +817,75 @@
         "title": "ProcessingStatus",
         "type": "object"
       },
+      "ProviderTaskTotals": {
+        "properties": {
+          "cached_tokens": {
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "error_calls": {
+            "title": "Error Calls",
+            "type": "integer"
+          },
+          "est_cost_nanousd": {
+            "title": "Est Cost Nanousd",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "ok_calls": {
+            "title": "Ok Calls",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "provider": {
+            "enum": [
+              "anthropic",
+              "openai",
+              "fake"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
+          "task": {
+            "enum": [
+              "answer",
+              "answer_deep",
+              "classify",
+              "query_rewrite"
+            ],
+            "title": "Task",
+            "type": "string"
+          },
+          "unknown_cost_calls": {
+            "title": "Unknown Cost Calls",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "calls",
+          "ok_calls",
+          "error_calls",
+          "input_tokens",
+          "cached_tokens",
+          "output_tokens",
+          "est_cost_nanousd",
+          "unknown_cost_calls",
+          "provider",
+          "task"
+        ],
+        "title": "ProviderTaskTotals",
+        "type": "object"
+      },
       "Reason": {
         "enum": [
           "not_a_file",
@@ -1213,6 +1282,55 @@
         "title": "Title",
         "type": "object"
       },
+      "Totals": {
+        "description": "What a set of calls adds up to; every figure is an exact integer. ``est_cost_nanousd`` sums\nthe known estimates only (US dollars x 10^9): ``unknown_cost_calls`` counts the ``ok`` calls\nleft out of it because their model has no price, so the cost is complete only when that is 0.\nAn ``error`` call has no tokens and no estimate, because the provider reported none.",
+        "properties": {
+          "cached_tokens": {
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "error_calls": {
+            "title": "Error Calls",
+            "type": "integer"
+          },
+          "est_cost_nanousd": {
+            "title": "Est Cost Nanousd",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "ok_calls": {
+            "title": "Ok Calls",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "unknown_cost_calls": {
+            "title": "Unknown Cost Calls",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "calls",
+          "ok_calls",
+          "error_calls",
+          "input_tokens",
+          "cached_tokens",
+          "output_tokens",
+          "est_cost_nanousd",
+          "unknown_cost_calls"
+        ],
+        "title": "Totals",
+        "type": "object"
+      },
       "UploadResult": {
         "properties": {
           "batch_id": {
@@ -1249,6 +1367,216 @@
           "batch_id"
         ],
         "title": "UploadResult",
+        "type": "object"
+      },
+      "UsageCall": {
+        "description": "One ledger row, exactly its columns. Token counts are null for an ``error`` call, and the\ncost is null when it is unknown (an error, or a model with no price), never 0.",
+        "properties": {
+          "cached_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cached Tokens"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "doc_count": {
+            "title": "Doc Count",
+            "type": "integer"
+          },
+          "error_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "authentication",
+                  "rate_limited",
+                  "unavailable",
+                  "timeout",
+                  "invalid_request",
+                  "bad_response"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Kind"
+          },
+          "est_cost_nanousd": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Est Cost Nanousd"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input Tokens"
+          },
+          "latency_ms": {
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Tokens"
+          },
+          "provider": {
+            "enum": [
+              "anthropic",
+              "openai",
+              "fake"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "task": {
+            "enum": [
+              "answer",
+              "answer_deep",
+              "classify",
+              "query_rewrite"
+            ],
+            "title": "Task",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "task",
+          "provider",
+          "model",
+          "status",
+          "error_kind",
+          "input_tokens",
+          "cached_tokens",
+          "output_tokens",
+          "est_cost_nanousd",
+          "latency_ms",
+          "doc_count"
+        ],
+        "title": "UsageCall",
+        "type": "object"
+      },
+      "UsageCalls": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UsageCall"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "items",
+          "limit",
+          "next_before"
+        ],
+        "title": "UsageCalls",
+        "type": "object"
+      },
+      "UsageSummary": {
+        "properties": {
+          "ends_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ends At"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderTaskTotals"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "month": {
+            "title": "Month",
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "title": "Starts At",
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/Totals"
+          }
+        },
+        "required": [
+          "month",
+          "starts_at",
+          "ends_at",
+          "groups",
+          "total"
+        ],
+        "title": "UsageSummary",
         "type": "object"
       },
       "ValidationError": {
@@ -1290,6 +1618,95 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/ai/usage": {
+      "get": {
+        "description": "The latest ledger rows, newest first (in the order they were written, by id), up to\n``limit`` (1 to 100, default 50). To read further, pass the page's ``next_before`` as\n``before``; rows written meanwhile do not shift the pages, as an offset would.",
+        "operationId": "read_usage_api_ai_usage_get",
+        "parameters": [
+          {
+            "description": "Rows per page, 1 to 100; left out, 50",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only rows with an id below this one: the next_before of the last page",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "Before",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageCalls"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "limit, before or a query parameter is not one the route takes"
+          }
+        },
+        "summary": "Read Usage",
+        "tags": [
+          "usage"
+        ]
+      }
+    },
+    "/api/ai/usage/summary": {
+      "get": {
+        "description": "The calls of one UTC month (``month``, ``YYYY-MM``, from 2000-01 to 9999-12; left out, the\ncurrent month in UTC) added up by provider and task, and in all: calls, ``ok`` and ``error``\ncalls, input, cached and output tokens, and the estimated cost in whole nano-dollars with the\nnumber of ``ok`` calls whose cost is unknown and so not in it. Added up in SQL over\n``ai_requests``, in one read snapshot, so the groups and the total agree.",
+        "operationId": "read_usage_summary_api_ai_usage_summary_get",
+        "parameters": [
+          {
+            "description": "A UTC month, YYYY-MM; left out, the current one",
+            "in": "query",
+            "name": "month",
+            "required": false,
+            "schema": {
+              "pattern": "^\\d{4}-\\d{2}$",
+              "title": "Month",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageSummary"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "The month or a query parameter is not one the route takes"
+          }
+        },
+        "summary": "Read Usage Summary",
+        "tags": [
+          "usage"
+        ]
+      }
+    },
     "/api/documents": {
       "get": {
         "description": "One page of documents in use (or, with ``trash``, of the trash), sorted by when they were\nadded, their name or their size, newest first unless ``order`` says otherwise. ``total``\ncounts every document the list holds, so the page can show how many pages there are.\n\n``label`` (a label's id, from ``GET /api/labels``) keeps only the documents that carry that\nlabel or a label below it. An id that names no label, or is not an id at all, is a 404 whose\nmessage does not repeat it.\n\n``type`` (a canonical extension, as ``POST /api/search`` takes it) and ``state`` (a state of a\ndocument in use) may each repeat, and keep the documents that match any of their values; left\nout, they keep every type or state. In the trash, ``state`` is the state a document had when\nit went there, the one a restore brings back. A value the list does not take is a 422 whose\nmessage does not repeat it. Every filter is applied in the statement that pages and counts,\nso ``total`` counts only the documents that pass them all.",

@@ -21,6 +21,7 @@ from vault.api import (
     search,
     session,
     shutdown,
+    usage,
 )
 from vault.core.config import Settings, load_settings
 from vault.core.headers import SecurityHeadersMiddleware
@@ -192,6 +193,7 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
     app.include_router(processing.router, prefix="/api")
     app.include_router(search.router, prefix="/api")
     app.include_router(shutdown.router, prefix="/api")
+    app.include_router(usage.router, prefix="/api")
     dist = settings.frontend.dist or DEFAULT_FRONTEND_DIST
     serving = serve_frontend and find_file(dist, INDEX) is not None
     if serving:

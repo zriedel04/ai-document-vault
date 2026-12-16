@@ -23,6 +23,14 @@ no price has an unknown cost (``None``, NULL in the table), never zero; a priced
 tokens costs exactly zero. Prompt-cache writes, which some providers bill above the input price,
 are not in ``Usage`` and so not in the estimate.
 
+**Reading.** :func:`usage_totals` adds up the rows written in a span of time by provider and task,
+in one SQL statement per level inside one read snapshot, and :func:`recent_calls` reads the latest
+rows, newest first, one page at a time (``GET /api/ai/usage/summary`` and ``GET /api/ai/usage``,
+:mod:`vault.api.usage`). Sums are SQLite's integer ``SUM``, exact, never a float. A row's
+``est_cost_nanousd`` is NULL for an ``ok`` call whose model has no price, which the totals count as
+``unknown_cost_calls`` and leave out of the cost, and for every ``error`` call, which has no tokens
+and so no estimate.
+
 **Errors.** Arguments of the wrong kind are a programming error (``ValueError``, fixed text). A
 database failure while writing is a :class:`LedgerError` with fixed text, logged by its class name
 only. The log line of a recorded call carries the row id, task, outcome and counts.
@@ -33,13 +41,13 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Final
 
-from sqlalchemy import Engine, insert
+from sqlalchemy import ColumnElement, Engine, RowMapping, and_, case, func, insert, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from vault.ai.providers.base import (
@@ -53,7 +61,7 @@ from vault.ai.providers.base import (
 )
 from vault.core.config import PRICE_PLACES, ModelPrice
 from vault.core.logging import log_event, metric
-from vault.db.engine import DatabaseError, write_transaction
+from vault.db.engine import DatabaseError, read_snapshot, write_transaction
 from vault.db.schema import ai_requests
 
 logger = logging.getLogger(__name__)
@@ -249,3 +257,121 @@ def record_call(
         doc_count=metric(doc_count),
     )
     return entry
+
+
+@dataclass(frozen=True, slots=True)
+class UsageTotals:
+    """What the calls of one group (or of all groups) add up to. Every figure is an exact integer.
+
+    ``est_cost_nanousd`` is the sum of the known costs only; ``unknown_cost_calls`` counts the
+    ``ok`` calls left out of it because their model has no price, so a total is complete exactly
+    when it is 0. ``error`` calls have no tokens and no cost (the provider reported none)."""
+
+    calls: int
+    ok_calls: int
+    error_calls: int
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    est_cost_nanousd: int
+    unknown_cost_calls: int
+
+
+@dataclass(frozen=True, slots=True)
+class UsageGroup:
+    provider: str
+    task: Task
+    totals: UsageTotals
+
+
+@dataclass(frozen=True, slots=True)
+class UsageReport:
+    """The calls written at or after ``start`` and before ``end`` (naive UTC; ``end`` None: no end),
+    by provider and task (only the pairs with calls, ordered by provider and then task), and in
+    all."""
+
+    groups: tuple[UsageGroup, ...]
+    total: UsageTotals
+
+
+def _count_where(condition: ColumnElement[bool]) -> ColumnElement[int]:
+    return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
+
+
+def _totals_columns() -> list[ColumnElement[int]]:
+    c = ai_requests.c
+    return [
+        func.count().label("calls"),
+        _count_where(c.status == CallStatus.OK.value).label("ok_calls"),
+        _count_where(c.status == CallStatus.ERROR.value).label("error_calls"),
+        func.coalesce(func.sum(c.input_tokens), 0).label("input_tokens"),
+        func.coalesce(func.sum(c.cached_tokens), 0).label("cached_tokens"),
+        func.coalesce(func.sum(c.output_tokens), 0).label("output_tokens"),
+        func.coalesce(func.sum(c.est_cost_nanousd), 0).label("est_cost_nanousd"),
+        _count_where(and_(c.status == CallStatus.OK.value, c.est_cost_nanousd.is_(None))).label(
+            "unknown_cost_calls"
+        ),
+    ]
+
+
+def _totals(row: RowMapping) -> UsageTotals:
+    # The CHECKs make every summed column an integer (typeof), so SUM is an exact integer.
+    return UsageTotals(**{field.name: row[field.name] for field in fields(UsageTotals)})
+
+
+def usage_totals(engine: Engine, start: datetime, end: datetime | None) -> UsageReport:
+    """The totals of the calls written at or after ``start`` and before ``end`` (naive UTC, as
+    the ledger stores times; ``end`` None leaves the span open at the end)."""
+    for bound in (start, end):
+        if bound is not None and (not isinstance(bound, datetime) or bound.tzinfo is not None):
+            msg = "the bounds must be datetimes without a time zone (UTC)"
+            raise ValueError(msg)
+    c = ai_requests.c
+    span = c.created_at >= start if end is None else and_(c.created_at >= start, c.created_at < end)
+    by_group = (
+        select(c.provider, c.task, *_totals_columns())
+        .where(span)
+        .group_by(c.provider, c.task)
+        .order_by(c.provider, c.task)
+    )
+    overall = select(*_totals_columns()).where(span)
+    with read_snapshot(engine) as connection:
+        group_rows = connection.execute(by_group).mappings().all()
+        total_row = connection.execute(overall).mappings().one()
+    groups = tuple(
+        UsageGroup(provider=row["provider"], task=Task(row["task"]), totals=_totals(row))
+        for row in group_rows
+    )
+    return UsageReport(groups=groups, total=_totals(total_row))
+
+
+def recent_calls(engine: Engine, limit: int, before: int | None = None) -> list[LedgerEntry]:
+    """Up to ``limit`` rows, newest first (by id: the order they were written in, which the
+    clock cannot reorder), only those with an id below ``before`` when it is given."""
+    _whole(limit, "limit")
+    if before is not None:
+        _whole(before, "before")
+    c = ai_requests.c
+    query = select(ai_requests).order_by(c.id.desc()).limit(limit)
+    if before is not None:
+        query = query.where(c.id < before)
+    with read_snapshot(engine) as connection:
+        rows = connection.execute(query).mappings().all()
+    return [
+        LedgerEntry(
+            id=row["id"],
+            created_at=row["created_at"],
+            task=Task(row["task"]),
+            provider=row["provider"],
+            model=row["model"],
+            status=CallStatus(row["status"]),
+            error_kind=None if row["error_kind"] is None else ErrorKind(row["error_kind"]),
+            input_tokens=row["input_tokens"],
+            cached_tokens=row["cached_tokens"],
+            output_tokens=row["output_tokens"],
+            est_cost_nanousd=row["est_cost_nanousd"],
+            latency_ms=row["latency_ms"],
+            doc_count=row["doc_count"],
+        )
+        for row in rows
+    ]
