@@ -1,4 +1,4 @@
-"""Versioned prompt files (plan section 9, ADR 0009): ``answer.v1.md`` and later ones.
+"""Versioned prompt files (plan section 9, ADR 0009): ``answer.v1.md``, ``answer.v2.md`` and so on.
 
 A prompt is a Markdown file in this package, loaded as package data, and named by its id
 (``answer.v1``: the task, a dot, ``v`` and a whole number). The id is stored with every result,
@@ -29,6 +29,7 @@ PROMPT_ID: Final = re.compile(r"[a-z][a-z_]*\.v[1-9][0-9]*")
 PROMPTS: Final = MappingProxyType(
     {
         "answer.v1": "5e272b95041e0378a7fdaab8e1b0f5c41c4e00448d929a95970e0e12ccc8b006",
+        "answer.v2": "936d0df57ccb2d3fd744acc467f08100832200011cb48a52f2ac6d886b164a97",
     }
 )
 

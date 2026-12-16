@@ -26,19 +26,19 @@ Pre-alpha. There is nothing to use day to day yet. The plan has phases 0 to 11 p
 
 **Phase 2, extraction and keyword search: mostly built.** Done:
 
-- extractors for TXT, Markdown, DOCX and the text layer of PDFs, run by the extraction stage in a sandboxed child process with a timeout and a memory cap;
+- extractors for TXT, Markdown, DOCX and the text layer of PDFs, with headings from DOCX styles, Markdown and a PDF's outline (bookmarks), run by the extraction stage in a sandboxed child process with a timeout and a memory cap; when an extractor gets a new version, documents whose pages an older version wrote are extracted again, once, at the next start;
 - the pages table, chunker v1 and an FTS5 keyword index, filled by the chunk stage;
 - keyword search (`POST /api/search`) and a **Search** page with highlighted snippets, type, label and import-date filters and paging;
 - a PDF viewer with **Go to page** that opens at a result's page, and a text view for the other types;
 - deterministic metadata: each import folder becomes a label, and a DOCX's or PDF's own title, author and dates are read by the metadata stage (for a PDF, its document information dictionary; XMP metadata is not read); the document page shows the labels and file properties.
 
-Left in Phase 2: PDF headings (which wait on ADR 0015, below). The phase is done when a search over the owner's own sample set finds the right documents and pages.
+The phase is done when a search over the owner's own sample set finds the right documents and pages.
 
-**Built ahead of its phase:** pause, resume and retry of background processing, an image viewer for PNG and JPEG (without text until OCR), `vault.ps1` `check`, `backup`, `restore` and `export`, and `python -m vault.eval`, which scores keyword search on the public evaluation set.
+**Built ahead of its phase:** pause, resume and retry of background processing, an image viewer for PNG and JPEG (without text until OCR), `vault.ps1` `check`, `backup`, `restore` and `export`, `python -m vault.eval`, which scores keyword search on the public evaluation set, and the Ask the Vault service of Phase 5 (`vault.answers.ask`, no route or screen yet), which answers a question from keyword retrieval with validated citations, the egress gate and a usage row per call, so far only with the offline fake provider.
 
 **API keys (Phase 5 groundwork).** `vault.ai.keys` stores, reads and deletes one API key per cloud provider in Windows Credential Manager, and nothing calls it yet. Next: entering a key on the Settings page and in `vault.ps1 configure` (showing only "key set, ends in ..."), the development override, and the Anthropic and OpenAI adapters that read the key at call time.
 
-**Waiting on the spikes.** The embedding model, the OCR engine and the PDF extraction approach are Proposed ([ADRs 0013 to 0015](docs/decisions/README.md)) until their spikes have run on the owner's PC. The PDF extractor is a first version on ADR 0015's proposal and finds no headings until pdfplumber is added for them; images and scanned PDFs are imported but hold no searchable text until the OCR stage (Phase 3); embeddings, semantic and hybrid search (Phase 4) and Ask the Vault (Phase 5) are not built. The full list of what has changed is in the [changelog](CHANGELOG.md).
+**Waiting on the spikes.** The embedding model, the OCR engine and the PDF extraction approach are Proposed ([ADRs 0013 to 0015](docs/decisions/README.md)) until their spikes have run on the owner's PC. The PDF extractor is a first version on ADR 0015's proposal and takes its headings from the outline, as the public PDF spike recommended, instead of pdfplumber's font sizes (a PDF without bookmarks has no headings); images and scanned PDFs are imported but hold no searchable text until the OCR stage (Phase 3); embeddings, semantic and hybrid search (Phase 4) and Ask the Vault (Phase 5) are not built. The full list of what has changed is in the [changelog](CHANGELOG.md).
 
 ## Architecture in brief
 
@@ -91,7 +91,7 @@ This project is built with AI coding tools, openly, under a fixed process ([`AGE
 1. **Claude Code implements** one focused change on a branch and opens a pull request that a reviewer can follow without the chat history.
 2. Tests, linting, type checks, the safety check and CI must pass.
 3. **OpenAI Codex reviews** the pull request independently. Each finding is checked on its merits and sorted: fixed now, fixed a better way, out of scope (a follow-up issue), or not valid (with evidence). Nothing is applied blindly.
-4. **The owner merges**, only after explicitly approving. No AI tool pushes to `main` or merges.
+4. **Merging.** Review repeats until Codex reports no issues on the latest commit. Claude Code then merges routine PRs under a written merge rule (CI green on Linux and Windows, no conflict, Codex clean on that exact commit); the owner delegated this and keeps every PR that changes the architecture, adds a dependency, touches private-data handling, or changes CI, the safety check or the rules themselves. No AI tool pushes to `main`.
 
 When a kind of mistake comes up in review more than once, it is recorded in the [Lessons from review](CLAUDE.md#lessons-from-review) list in `CLAUDE.md` (eleven entries so far, such as "fix the class, not the instance" and "assume the bypass"), so that later changes are checked against it before they are pushed.
 
