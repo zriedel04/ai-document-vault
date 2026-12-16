@@ -144,7 +144,10 @@ class FakeProvider:
     def _count_input(req: LLMRequest) -> int:
         total = count_tokens(req.system)
         total += sum(count_tokens(message.content) for message in req.messages)
-        total += sum(count_tokens(s.title) + count_tokens(s.text) for s in req.sources)
+        total += sum(
+            count_tokens(s.title) + count_tokens(s.text) + sum(map(count_tokens, s.section))
+            for s in req.sources
+        )
         if req.output_schema is not None:
             total += count_tokens(_canonical(thaw(req.output_schema)))
         return total
@@ -156,7 +159,10 @@ class FakeProvider:
             "model": req.model,
             "system": req.system,
             "messages": [[m.role.value, m.content] for m in req.messages],
-            "sources": [[s.label, s.title, s.text, s.page_start, s.page_end] for s in req.sources],
+            "sources": [
+                [s.label, s.title, s.text, s.page_start, s.page_end, list(s.section)]
+                for s in req.sources
+            ],
             "output_schema": thaw(req.output_schema),
             "max_output_tokens": req.max_output_tokens,
             "effort": None if req.effort is None else req.effort.value,
