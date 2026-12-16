@@ -108,6 +108,8 @@ All notable changes are recorded here, following [Keep a Changelog](https://keep
 
 ### Fixed
 
+- Extractor documentation after the PDF outline headings and start-up re-extraction: `backend/README.md` no longer says that nothing re-extracts pages of an older extractor (start-up does, once) and names `pdf-3` as the current PDF extractor, and `docs/architecture.md` loses a stale duplicate of the golden-file row (which still said `pdf-1`) while the remaining row says the golden files record `pdf-3`.
+
 - The cited answer of ADR 0011 had two definitions that disagreed: `vault.ai.answer.CitedAnswer`, whose schema is sent to the provider, allowed `quote` and `missing` to be `null` and had no size bounds, while the citation validator's `StructuredAnswer` required both as text, so `parse_answer` refused a normal answer with `missing: null` that the provider schema and `FakeProvider` produce. `vault.answers.citations.StructuredAnswer` is now the one definition: `ANSWER_SCHEMA` is its JSON schema (`answer_json_schema`, with its size bounds and without the code's docstrings), and `read_answer` and `parse_answer` both read through its `read_structured`. `quote` and `missing` may be `null`; the validator treats a `null` quote as a missing one (`missing_quote`) and a `null` note with the flag as `missing_note`. `CitedAnswer` is removed. Tests check every field's type, nullability and bound in the schema, compare the schema with both readers on 4,000 generated answers through an independent JSON Schema check, and fail if another class declares the answer's fields.
 
 ### Security
