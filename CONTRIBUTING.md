@@ -43,8 +43,8 @@ Backend work needs Python 3.12 and [uv](https://docs.astral.sh/uv/). From `backe
 3. Make small commits using Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `chore:`, `ci:`).
 4. Run `pre-commit run --all-files` and the tests.
 5. Open a pull request using the template, covering what changed, why, architectural decisions, files and components affected, and how it was tested.
-6. An independent reviewer (OpenAI Codex, arranged by the maintainer) reviews the PR. Reviews run automatically or by commenting `@codex review` on the PR. `AGENTS.md` holds the reviewer guidelines (its `## Review guidelines` section): what blocks a merge, what to check, and how findings are reported. Each finding is evaluated on its merits: legitimate ones are fixed, and disagreement is explained in the PR rather than ignored.
-7. The maintainer merges only after explicitly approving.
+6. An independent reviewer (OpenAI Codex, arranged by the maintainer) reviews the PR. Reviews run automatically or by commenting `@codex review` on the PR, and are repeated after each round of fixes until Codex reports no issues. `AGENTS.md` holds the reviewer guidelines (its `## Review guidelines` section): what blocks a merge, what to check, and how findings are reported. Each finding is evaluated on its merits: legitimate ones are fixed, and disagreement is explained in the PR rather than ignored.
+7. The maintainer merges, or has delegated merging to Claude Code under the merge rule in `AGENTS.md` (Codex clean on the head commit, CI green, no conflict, and no change that needs the maintainer's decision).
 
 Docs, ADRs, tests, `AGENTS.md` and `CLAUDE.md` are updated in the same PR as the change, so a reviewer needs no conversation history. After a major phase, the whole phase may be audited against the architecture plan and ADRs.
 
