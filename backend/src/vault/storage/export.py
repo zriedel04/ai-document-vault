@@ -3,12 +3,23 @@
     <target>/
       files/<folders of the first import>/<name of the first import>   each current original
       manifest.json   every exported document: states, title, labels, file properties, versions,
-                      import sources, hashes, sizes
+                      import sources, hashes, sizes, and the file(s) it was written to
       manifest.csv    the same, one row per import source, for a spreadsheet
 
-The layout follows the first import (earliest, ties broken by id: the rule that names a document
-in the library); a layout by collection is not implemented, and a document's collections and
-tags are in its ``labels``. Each document's title is the one the library
+That is the folder layout (``FOLDER_LAYOUT``, the default): the folders and file name of the first
+import (earliest, ties broken by id: the rule that names a document in the library). The collection
+layout (``COLLECTION_LAYOUT``) writes instead
+
+      files/Collections/<collection path>/<name of the first import>   once for each collection
+      files/Unfiled/<folders of the first import>/<name of the first import>   in no collection
+
+A document is in a collection when it carries that ``collection`` label by an assignment the owner
+has not rejected (the library's rule, ``vault.db.labels.UNDER_LABEL_SQL``), and it is written once
+in each of its collections, in the library's order; a nested collection is a nested folder. The two
+top folders are fixed names this module makes, so no collection can take the place of ``Unfiled``,
+and each collection gets a folder of its own even when two names clean to the same one. Each
+document's ``files`` in the manifest lists every path it was written to. Each document's title is
+the one the library
 shows, with its source (``vault.ingest.path_metadata.resolved_title``: a DOCX's or PDF's own
 title, else the first import's file name), its labels are listed
 in the library's order (``vault.db.labels.label_order``) with their full path, and its file
@@ -47,7 +58,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from vault.db.fields import FILE_PROPERTIES, NAMES
-from vault.db.labels import label_order, label_path
+from vault.db.labels import COLLECTION, REJECTED, label_order, label_path
 from vault.ingest.path_metadata import PENDING_KEY, resolved_title
 from vault.storage.backup import (
     BackupError,
@@ -73,8 +84,17 @@ MANIFEST_CSV: Final = "manifest.csv"
 TEMP_PREFIX: Final = ".vault-export-"
 TEMP_NAME_UNITS: Final = len(TEMP_PREFIX) + 8  # tempfile.mkdtemp adds eight characters
 FORMAT: Final = "ai-document-vault-export"
-FORMAT_VERSION: Final = 3  # 2: title and labels; 3: file_properties
+FORMAT_VERSION: Final = 4  # 2: title and labels; 3: file_properties; 4: layout and files
 TRASHED: Final = "trashed"
+FOLDER_LAYOUT: Final = "folder"
+COLLECTION_LAYOUT: Final = "collection"
+LAYOUTS: Final = (FOLDER_LAYOUT, COLLECTION_LAYOUT)
+# The top folders of the collection layout, below ``files/``. Fixed text, never a label's name.
+COLLECTIONS_FOLDER: Final = "Collections"
+UNFILED_FOLDER: Final = "Unfiled"
+TOO_LONG: Final = (
+    "the export folder's path is too long to leave room for file names; name a shorter one"
+)
 
 # Windows path limits, in UTF-16 code units, as Windows counts them. MAX_PATH is 260 with the
 # terminating NUL; a folder must leave room for an 8.3 file name in it (CreateDirectory).
@@ -95,8 +115,10 @@ DEVICES: Final = frozenset(
 FORMULA_STARTS: Final = ("=", "+", "-", "@", "\t", "\r", "\uff1d", "\uff0b", "\uff0d", "\uff20")
 
 # The columns of manifest.csv: the document's, its current version's, then one import source's.
+# ``files`` is the JSON list of manifest.json (every path the document was written to).
 DOCUMENT_COLUMNS: Final = (
-    "id", "file", "problem", "state", "state_before_trash", "local_only", "created_at", "trashed_at"
+    "id", "file", "files", "problem", "state", "state_before_trash", "local_only", "created_at",
+    "trashed_at",
 )  # fmt: skip
 # The document's title, the title's source and its labels (a JSON list, as in manifest.json).
 DESCRIPTION_COLUMNS: Final = ("title", "title_source", "labels")
@@ -130,6 +152,9 @@ class ExportResult:
     leftovers: int  # folders of earlier exports that did not finish, beside the target
     labels_complete: bool  # False: the app has not yet labelled the imports of an older vault
     private: bool | None  # Windows: is the export, all of it, owner-only? None elsewhere
+    layout: str = FOLDER_LAYOUT  # one of LAYOUTS
+    extra_copies: int = 0  # collection layout: copies beyond the first, for several collections
+    unfiled: int = 0  # collection layout: documents exported that are in no collection
 
     @property
     def problems(self) -> int:
@@ -201,18 +226,44 @@ class _Folder:
         return units("\\".join(self.rel))
 
 
+def _folder_limit(base_units: int, rel_units: int) -> int:
+    """How long the name of a new folder may be inside the export folder at ``rel_units`` below
+    an export whose own path is ``base_units`` long: it must fit within ``MAX_FOLDER_PATH`` and
+    leave room for a file name of ``MIN_NAME_UNITS`` in it within ``MAX_FILE_PATH``."""
+    file_room = MAX_FILE_PATH - base_units - 1
+    folder_room = MAX_FOLDER_PATH - base_units - 1
+    return min(
+        COMPONENT_UNITS,
+        folder_room - rel_units - 1,
+        file_room - rel_units - 1 - MIN_NAME_UNITS - 1,
+    )
+
+
+def _tops(layout: str) -> tuple[str, ...]:
+    """The fixed folders a layout makes below ``files/``."""
+    return (COLLECTIONS_FOLDER, UNFILED_FOLDER) if layout == COLLECTION_LAYOUT else ()
+
+
 class _Layout:
     """Places documents in the export's ``files/`` tree, creating folders and files as it goes.
 
     Names are claimed in the order documents are placed, so the same vault gives the same paths.
     A folder of the owner's that several documents share is made once and reused; a folder name
-    that a file already holds (or the other way round) gets a number."""
+    that a file already holds (or the other way round) gets a number. The layout's fixed top
+    folders (``_tops``) are made first, under their exact names."""
 
-    def __init__(self, root: Path, base_units: int) -> None:
+    def __init__(self, root: Path, base_units: int, tops: tuple[str, ...] = ()) -> None:
+        self.base_units = base_units
         self.file_room = MAX_FILE_PATH - base_units - 1  # what is left below the export folder
-        self.folder_room = MAX_FOLDER_PATH - base_units - 1
         root.mkdir()
         self.root = _Folder(root, (FILES,))
+        self.tops: dict[str, _Folder] = {}
+        for name in tops:
+            if _folder_limit(base_units, self.root.rel_units) < units(name):
+                raise ExportError(TOO_LONG)  # run_export refuses such a target before this
+            (root / name).mkdir()
+            self.root.taken.add(name.casefold())
+            self.tops[name] = _Folder(root / name, (FILES, name))
 
     def _claim(
         self, folder: _Folder, stem: str, extension: str, limit: int
@@ -228,18 +279,17 @@ class _Layout:
                 yield name, number > 1
             number += 1
 
-    def _child(self, folder: _Folder, segment: str) -> _Folder | None:
+    def _child(self, folder: _Folder, segment: str, *, exact: bool) -> _Folder | None:
         """The export folder for one of the owner's folders inside ``folder``, or None if a new
-        one would leave too little room for the file name."""
+        one would leave too little room for the file name. Folders of an import that Windows
+        would make one (by case, or a trailing dot) share one export folder; with ``exact`` (a
+        collection's levels) every distinct name has a folder of its own, so two collections whose
+        names clean to the same text are never merged."""
         wanted = _clean(segment) or "_"
-        key = wanted.casefold()
+        key = segment if exact else wanted.casefold()
         if key in folder.children:
             return folder.children[key]
-        limit = min(
-            COMPONENT_UNITS,
-            self.folder_room - folder.rel_units - 1,
-            self.file_room - folder.rel_units - 1 - MIN_NAME_UNITS - 1,
-        )
+        limit = _folder_limit(self.base_units, folder.rel_units)
         if limit < MIN_FOLDER_UNITS:
             return None
         for name, _ in self._claim(folder, wanted, "", limit):
@@ -252,12 +302,15 @@ class _Layout:
             return child
         raise AssertionError  # pragma: no cover - _claim never ends
 
-    def create(self, segments: list[str], filename: str) -> tuple[_Folder, str, int, bool, bool]:
-        """Create an empty file for a document; return its folder, name, open descriptor, whether
-        it was numbered, and whether it was placed above its own folder."""
-        folder, higher = self.root, False
+    def create(
+        self, start: _Folder, segments: list[str], filename: str, *, exact: bool = False
+    ) -> tuple[_Folder, str, int, bool, bool]:
+        """Create an empty file for a document in ``segments`` below ``start``; return its folder,
+        name, open descriptor, whether it was numbered, and whether it was placed above its own
+        folder (never above ``start``)."""
+        folder, higher = start, False
         for segment in segments:
-            child = self._child(folder, segment)
+            child = self._child(folder, segment, exact=exact)
             if child is None:
                 higher = True
                 break
@@ -471,6 +524,28 @@ def _label_entries(rows: _Rows) -> dict[str, list[dict[str, Any]]]:
     return of
 
 
+def _collections_of(rows: _Rows) -> dict[str, list[tuple[str, list[str]]]]:
+    """Each document's collections, as ``(label id, path)``, in the library's order: the
+    ``collection`` labels it carries by an assignment that was not rejected (the library's rule),
+    each once however many sources assign it."""
+    known = {row["id"]: row for row in rows.labels}
+    tree = {row["id"]: (row["name"], row["parent_id"]) for row in rows.labels}
+    found: dict[str, dict[str, list[str]]] = {}
+    for assignment in rows.assignments:
+        label = known.get(assignment["label_id"])
+        if label is None or label["kind"] != COLLECTION or assignment["status"] == REJECTED:
+            continue
+        found.setdefault(assignment["document_id"], {})[label["id"]] = list(
+            label_path(tree, label["id"])
+        )
+    return {
+        document_id: sorted(
+            by_label.items(), key=lambda item: label_order(COLLECTION, item[1], "", item[0])
+        )
+        for document_id, by_label in found.items()
+    }
+
+
 def _title_entry(sources: list[sqlite3.Row], from_file: object) -> dict[str, str] | None:
     """The title the library shows: the current version's own title, else the first import's
     file name (``resolved_title``)."""
@@ -526,7 +601,10 @@ def csv_bytes(documents: list[dict[str, Any]]) -> bytes:
             *(document["file_properties"][name] for name in NAMES),
         ]
         head = [
-            *(document[c] for c in DOCUMENT_COLUMNS),
+            *(
+                json.dumps(document[c], ensure_ascii=False) if c == "files" else document[c]
+                for c in DOCUMENT_COLUMNS
+            ),
             *description,
             *(current.get(c) for c in VERSION_COLUMNS),
         ]
@@ -579,13 +657,39 @@ class _Counts:
     trash_left_out: int = 0
     renamed: int = 0
     placed_higher: int = 0
+    extra_copies: int = 0
+    unfiled: int = 0
+
+
+@dataclass(frozen=True)
+class _Placement:
+    """Where one copy of a document goes: ``segments`` below ``start``, keyed exactly or not
+    (``_Layout.create``), and the collection it is the copy for (None outside one)."""
+
+    start: _Folder
+    segments: list[str]
+    exact: bool
+    collection_id: str | None
+
+
+def _placements(
+    layout: _Layout, kind: str, folders: list[str], collections: list[tuple[str, list[str]]]
+) -> list[_Placement]:
+    """Every place a document is written to under ``kind``, the layout."""
+    if kind == FOLDER_LAYOUT:
+        return [_Placement(layout.root, folders, exact=False, collection_id=None)]
+    if not collections:
+        return [_Placement(layout.tops[UNFILED_FOLDER], folders, exact=False, collection_id=None)]
+    top = layout.tops[COLLECTIONS_FOLDER]
+    return [_Placement(top, path, exact=True, collection_id=label) for label, path in collections]
 
 
 def _export_documents(
-    layout: _Layout, store: BlobStore, rows: _Rows, *, trash: bool
+    layout: _Layout, store: BlobStore, rows: _Rows, *, trash: bool, kind: str
 ) -> tuple[list[dict[str, Any]], _Counts]:
     documents, versions, sources = rows.documents, rows.versions, rows.sources
     labels_of = _label_entries(rows)
+    collections_of = _collections_of(rows)
     by_document: dict[str, list[sqlite3.Row]] = {}
     for version in versions:
         by_document.setdefault(version["document_id"], []).append(version)
@@ -601,7 +705,8 @@ def _export_documents(
         own_versions = by_document.get(document["id"], [])
         own_sources = sources_of.get(document["id"], [])
         current = next((v for v in own_versions if v["id"] == document["current_version_id"]), None)
-        file, problem = None, None
+        files: list[dict[str, Any]] = []
+        problem = None
         if current is None or not _blob_ok(current):
             problem = "damaged"
         else:
@@ -617,21 +722,38 @@ def _export_documents(
                     filename = str(own_sources[0]["original_filename"])
                 else:
                     segments, filename = [], f"{document['id']}.{current['ext']}"
-                folder, name, fd, numbered, higher = layout.create(segments, filename)
-                try:
-                    digest = _copy(found, fd, current["size"])
-                except _SourceReadError:
-                    problem = "unreadable"
-                else:
-                    if digest != current["blob_sha256"]:
-                        problem = "damaged"
+                collections = collections_of.get(document["id"], [])
+                written: list[tuple[_Folder, str, str | None]] = []
+                numbered_any = higher_any = False
+                for place in _placements(layout, kind, segments, collections):
+                    folder, name, fd, numbered, higher = layout.create(
+                        place.start, place.segments, filename, exact=place.exact
+                    )
+                    written.append((folder, name, place.collection_id))
+                    try:
+                        digest = _copy(found, fd, current["size"])
+                    except _SourceReadError:
+                        problem = "unreadable"
+                    else:
+                        if digest != current["blob_sha256"]:
+                            problem = "damaged"
+                    if problem is not None:
+                        break  # every copy of this document is taken back below
+                    numbered_any |= numbered
+                    higher_any |= higher
                 if problem is None:
-                    file = "/".join((*folder.rel, name))
-                    counts.renamed += int(numbered)
-                    counts.placed_higher += int(higher)
+                    files = [
+                        {"path": "/".join((*folder.rel, name)), "collection_id": collection_id}
+                        for folder, name, collection_id in written
+                    ]
+                    counts.renamed += int(numbered_any)
+                    counts.placed_higher += int(higher_any)
+                    counts.extra_copies += len(written) - 1
+                    counts.unfiled += int(kind == COLLECTION_LAYOUT and not collections)
                 else:
-                    (folder.path / name).unlink()
-                    folder.taken.discard(name.casefold())
+                    for folder, name, _ in written:
+                        (folder.path / name).unlink()
+                        folder.taken.discard(name.casefold())
         if problem is None:
             counts.exported += 1
         else:
@@ -640,7 +762,8 @@ def _export_documents(
         entries.append(
             {
                 "id": document["id"],
-                "file": file,
+                "file": files[0]["path"] if files else None,
+                "files": files,
                 "problem": problem,
                 "state": document["state"],
                 "state_before_trash": document["state_before_trash"],
@@ -663,11 +786,15 @@ def run_export(
     target: Path,
     *,
     include_trash: bool = False,
+    layout: str = FOLDER_LAYOUT,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     secure: Callable[[Path, bool], bool | None] = _secure_target,
     tree: Callable[[Path], bool] = _tree_is_private,
 ) -> ExportResult:
     """Export the vault at ``vault_root`` into ``target`` (see the module docstring)."""
+    if layout not in LAYOUTS:
+        msg = "the export layout is not one this program writes (folder or collection)"
+        raise ExportError(msg)
     try:
         target = check_target(target, vault_root)
     except BackupError as error:
@@ -678,11 +805,11 @@ def run_export(
         msg = "the export folder cannot be a drive's top folder; name a folder on it"
         raise ExportError(msg)
     base_units = max(units(str(target)), units(str(parent)) + 1 + TEMP_NAME_UNITS)
-    if base_units > MAX_FOLDER_PATH - 1 - len(FILES) - 1 - MIN_NAME_UNITS:
-        msg = (
-            "the export folder's path is too long to leave room for file names; name a shorter one"
-        )
-        raise ExportError(msg)
+    tops = _tops(layout)
+    if base_units > MAX_FOLDER_PATH - 1 - len(FILES) - 1 - MIN_NAME_UNITS or any(
+        _folder_limit(base_units, len(FILES)) < units(name) for name in tops
+    ):
+        raise ExportError(TOO_LONG)
     _check_empty_target(target)
     if _lstat(parent) is None:
         parent.mkdir(parents=True, exist_ok=True)
@@ -695,13 +822,18 @@ def run_export(
     building = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=parent))
     try:
         private = secure(building, True)
-        layout = _Layout(building / FILES, base_units)
+        tree_layout = _Layout(building / FILES, base_units, tops)
         entries, counts = _export_documents(
-            layout, BlobStore(VaultPaths(vault_root).blobs), rows, trash=include_trash
+            tree_layout,
+            BlobStore(VaultPaths(vault_root).blobs),
+            rows,
+            trash=include_trash,
+            kind=layout,
         )
         manifest = {
             "format": FORMAT,
             "format_version": FORMAT_VERSION,
+            "layout": layout,
             "exported_at": now().astimezone(UTC).isoformat().replace("+00:00", "Z"),
             "trash_included": include_trash,
             "labels_complete": rows.labels_complete,
@@ -736,4 +868,7 @@ def run_export(
         leftovers=leftovers,
         labels_complete=rows.labels_complete,
         private=private,
+        layout=layout,
+        extra_copies=counts.extra_copies,
+        unfiled=counts.unfiled,
     )

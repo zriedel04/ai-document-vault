@@ -2,7 +2,9 @@
 
 The folder may also come in the ``VAULT_EXPORT_TO`` environment variable, which is how the launcher
 passes it, for the reason ``vault.backup`` gives. ``--include-trash`` adds the documents in the
-trash, which are left out by default. What is written and how is in :mod:`vault.storage.export`.
+trash, which are left out by default. ``--layout collection`` lays the originals out by collection
+instead of by the folders they were imported from (``--layout folder``, the default). What is
+written and how is in :mod:`vault.storage.export`.
 
 The output is counts only. No file name, hash or folder is printed, the target included: messages
 are fixed text, an error this package does not own is shown only by its class name, and a
@@ -19,7 +21,14 @@ from pathlib import Path
 
 from vault.backup import FixedErrorParser
 from vault.core.config import load_settings
-from vault.storage.export import ExportError, ExportResult, run_export
+from vault.storage.export import (
+    COLLECTION_LAYOUT,
+    FOLDER_LAYOUT,
+    LAYOUTS,
+    ExportError,
+    ExportResult,
+    run_export,
+)
 from vault.storage.layout import VaultPathError, validate_vault_root
 
 TARGET_ENV_VAR = "VAULT_EXPORT_TO"
@@ -39,16 +48,30 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument(
         "--include-trash", action="store_true", help="also export the documents in the trash"
     )
+    command.add_argument(
+        "--layout",
+        choices=LAYOUTS,
+        default=FOLDER_LAYOUT,
+        help="lay the originals out by the folders they were imported from (folder, the default) "
+        "or by collection (collection)",
+    )
     return command
 
 
 def report(result: ExportResult) -> list[str]:
     """The lines printed after an export: counts only."""
+    collection = result.layout == COLLECTION_LAYOUT
     lines = [
-        "Export written.",
+        "Export written, laid out by " + ("collection." if collection else "original folder."),
         f"Documents exported: {result.exported}",
         f"Documents in the trash, left out: {result.trash_left_out}",
     ]
+    if collection:
+        lines.append(f"Documents in no collection, written under Unfiled: {result.unfiled}")
+    if result.extra_copies:
+        lines.append(
+            f"Extra copies written for documents in more than one collection: {result.extra_copies}"
+        )
     if result.renamed:
         lines.append(
             f"Documents given a numbered name because another had theirs: {result.renamed}"
@@ -105,7 +128,9 @@ def _export(argv: Sequence[str] | None) -> ExportResult:
         msg = "no vault folder is set: set vault.path in backend\\config.toml"
         raise ExportError(msg)
     vault_root = validate_vault_root(settings.vault.path)
-    return run_export(vault_root, Path(target), include_trash=args.include_trash)
+    return run_export(
+        vault_root, Path(target), include_trash=args.include_trash, layout=args.layout
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
