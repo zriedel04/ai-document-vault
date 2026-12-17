@@ -23,16 +23,21 @@
                           folder for its latest one) into a new, empty vault folder: the
                           database, every original file checked against its hash, the token and
                           the settings. It never writes over a vault.
-    .\vault.ps1 export -To <folder> [-IncludeTrash]
+    .\vault.ps1 export -To <folder> [-IncludeTrash] [-Layout folder|collection]
                           Write every document's original into a new or empty folder, in the
-                          folders it was imported from, with manifest.json and manifest.csv.
-                          Documents in the trash are left out unless -IncludeTrash is given.
+                          folders it was imported from (or by collection, with -Layout
+                          collection), with manifest.json and manifest.csv. Documents in the
+                          trash are left out unless -IncludeTrash is given.
 
     -NoBrowser            Do not open the browser (run and dev).
     -To <folder>          The backup folder (backup) or export folder (export), outside the
                           vault folder; the new vault folder (restore).
     -From <folder>        The snapshot, or the backup folder, to restore from (restore).
     -IncludeTrash         Also export the documents in the trash (export).
+    -Layout <layout>      How the export lays out the originals (export): folder (the default),
+                          in the folders they were imported from; or collection, one copy in
+                          each collection's folder under Collections, and the documents in no
+                          collection under Unfiled in the folders they were imported from.
 
     The settings come from backend\config.toml (copy config.example.toml there and set the vault
     folder) or from the file named by the AIVAULT_CONFIG environment variable.
@@ -57,11 +62,16 @@ param(
 
     [string]$From,
 
-    [switch]$IncludeTrash
+    [switch]$IncludeTrash,
+
+    # Checked by Invoke-Export with a fixed message (ValidateSet would repeat the typed value).
+    [string]$Layout
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+# Whether -Layout was given at all, so that an empty value is refused rather than taken as none.
+$script:LayoutGiven = $PSBoundParameters.ContainsKey('Layout')
 
 $script:Root = $PSScriptRoot
 $script:BackendDir = Join-Path $script:Root 'backend'
@@ -97,6 +107,8 @@ $script:RestoreFromVariable = 'VAULT_RESTORE_FROM'
 $script:RestoreToVariable = 'VAULT_RESTORE_TO'
 # The environment variable that carries the export folder; see backend/src/vault/export.py.
 $script:ExportVariable = 'VAULT_EXPORT_TO'
+# The export layouts the backend writes (LAYOUTS in backend/src/vault/storage/export.py).
+$script:ExportLayouts = @('folder', 'collection')
 
 
 function Test-TokenShape {
@@ -899,16 +911,28 @@ function Invoke-Restore {
 function Invoke-Export {
     <# Export the vault into a new or empty folder (docs/launcher.md). The folder goes to the
        backend in an environment variable, as for backup and for the same reason, and a relative
-       folder is taken from this window's location. The backend prints counts only. -Python
-       replaces the backend's interpreter, for the tests. #>
-    param([string]$Target, [switch]$IncludeTrash, [object]$Python)
+       folder is taken from this window's location. -Layout is one of $script:ExportLayouts, in
+       any case, and reaches the backend as --layout in lower case; any other value is refused
+       with fixed text that does not repeat it. The backend prints counts only. -Python replaces
+       the backend's interpreter, for the tests. #>
+    param([string]$Target, [switch]$IncludeTrash, [string]$Layout, [object]$Python)
     if (-not $Target) {
         throw 'name the export folder, for example: .\vault.ps1 export -To E:\VaultExport'
+    }
+    $layoutName = $null
+    if ($PSBoundParameters.ContainsKey('Layout')) {
+        foreach ($known in $script:ExportLayouts) {
+            if ($known -eq $Layout) { $layoutName = $known }
+        }
+        if ($null -eq $layoutName) {
+            throw 'the export layout is folder or collection, for example: .\vault.ps1 export -To E:\VaultExport -Layout collection'
+        }
     }
     if ($null -eq $Python) { $Python = Get-BackendPython }
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target)
     $arguments = @('-m', 'vault.export')
     if ($IncludeTrash) { $arguments += '--include-trash' }
+    if ($null -ne $layoutName) { $arguments += @('--layout', $layoutName) }
     $previous = [Environment]::GetEnvironmentVariable($script:ExportVariable, 'Process')
     [Environment]::SetEnvironmentVariable($script:ExportVariable, $folder, 'Process')
     Push-Location -LiteralPath $script:BackendDir
@@ -935,7 +959,7 @@ function Invoke-Export {
 
 function Main {
     if (-not $Command) {
-        Write-Host 'Usage: .\vault.ps1 <install|run|stop|dev|check|backup|restore|export> [-NoBrowser] [-To <folder>] [-From <folder>] [-IncludeTrash]   (Get-Help .\vault.ps1 for details)'
+        Write-Host 'Usage: .\vault.ps1 <install|run|stop|dev|check|backup|restore|export> [-NoBrowser] [-To <folder>] [-From <folder>] [-IncludeTrash] [-Layout folder|collection]   (Get-Help .\vault.ps1 for details)'
         exit 2
     }
     try {
@@ -947,7 +971,14 @@ function Main {
             'check' { Invoke-Check }
             'backup' { Invoke-Backup $To }
             'restore' { Invoke-Restore $From $To }
-            'export' { Invoke-Export $To -IncludeTrash:$IncludeTrash }
+            'export' {
+                if ($script:LayoutGiven) {
+                    Invoke-Export $To -IncludeTrash:$IncludeTrash -Layout $Layout
+                }
+                else {
+                    Invoke-Export $To -IncludeTrash:$IncludeTrash
+                }
+            }
         }
     }
     catch {

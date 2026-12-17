@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -26,7 +27,15 @@ from vault.db import ids
 from vault.db.documents import get_document, move_to_trash
 from vault.db.engine import create_vault_engine, write_transaction
 from vault.db.fields import FILE_PROPERTIES, NAMES, FileProperties, replace_file_properties
-from vault.db.labels import MAX_PATH_LEVELS, add_folder_labels
+from vault.db.labels import (
+    COLLECTION,
+    MAX_PATH_LEVELS,
+    TAG,
+    LabelNode,
+    add_folder_labels,
+    assign_owner_label,
+    create_owner_label,
+)
 from vault.db.migrate import upgrade_to_latest
 from vault.db.schema import document_versions
 from vault.ingest.importer import Importer, ImportRequest
@@ -34,7 +43,9 @@ from vault.ingest.path_metadata import FILENAME, PENDING_KEY, label_pending_sour
 from vault.storage import export as export_module
 from vault.storage.blobs import BlobStore
 from vault.storage.export import (
+    COLLECTION_LAYOUT,
     CSV_COLUMNS,
+    LAYOUTS,
     MAX_FILE_PATH,
     MAX_FOLDER_PATH,
     PROPERTY_COLUMNS,
@@ -605,7 +616,7 @@ class TestTitlesAndLabels:
         flat = vault.add("upload.txt")
         export(vault, target)
         documents = {d["id"]: d for d in manifest(target)["documents"]}
-        assert manifest(target)["format_version"] == 3
+        assert manifest(target)["format_version"] == 4
         assert manifest(target)["labels_complete"] is True
         assert documents[nested]["title"] == {"value": "Lab report 3", "source": "filename"}
         labels = documents[nested]["labels"]
@@ -865,7 +876,7 @@ class TestFileProperties:
             FileProperties(author="A. Author", created="2026-03-04T05:06:07Z", modified="2026"),
         )
         export(vault, target)
-        assert manifest(target)["format_version"] == 3
+        assert manifest(target)["format_version"] == 4
         by_id = {d["id"]: d for d in manifest(target)["documents"]}
         assert by_id[stated]["file_properties"] == {
             "title": None, "author": "A. Author", "created": "2026-03-04T05:06:07Z",
@@ -1017,6 +1028,33 @@ class TestTheCommandLine:
         assert cli.main(["--include-trash"]) == 0
         assert "Documents exported: 1" in capsys.readouterr().out
 
+    def test_the_collection_layout_is_chosen_and_prints_counts_only(
+        self, settings: Path, vault: Vault, target: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        document = vault.add("intake.txt", ["Clinic"])
+        collect(vault, document, collection(vault, "Clinic intake"), collection(vault, "Other"))
+        vault.add("loose.txt")
+        assert cli.main(["--to", str(target), "--layout", "collection"]) == 0
+        out, err = capsys.readouterr()
+        assert "laid out by collection" in out
+        assert "Documents exported: 2" in out
+        assert "under Unfiled: 1" in out
+        assert "more than one collection: 1" in out
+        assert err == ""
+        for word in self.private_words(vault, target):
+            assert word not in out + err
+        assert manifest(target)["layout"] == "collection"
+
+    def test_the_folder_layout_is_the_default_and_can_be_named(
+        self, settings: Path, vault: Vault, target: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        vault.add("intake.txt", ["Clinic"])
+        assert cli.main(["--to", str(target)]) == 0
+        assert manifest(target)["layout"] == "folder"
+        assert cli.main(["--to", str(target.parent / "named"), "--layout", "folder"]) == 0
+        assert manifest(target.parent / "named")["layout"] == "folder"
+        assert "laid out by original folder" in capsys.readouterr().out
+
     def test_without_a_folder_it_says_how_to_give_one(
         self, settings: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -1099,6 +1137,11 @@ class TestTheCommandLine:
             ["--t", PRIVATE_NAME],
             ["--include-trash=" + PRIVATE_NAME],
             [PRIVATE_NAME],
+            ["--layout", PRIVATE_NAME],
+            ["--layout"],
+            ["--layout=Collection"],
+            ["--layout", "collection", PRIVATE_NAME],
+            ["--lay", "collection"],
         ],
     )
     def test_a_malformed_command_line_never_repeats_what_was_typed(
@@ -1115,10 +1158,307 @@ class TestTheCommandLine:
         result = ExportResult(
             exported=1, missing=2, damaged=3, unreadable=4, trash_left_out=5, renamed=6,
             placed_higher=7, leftovers=8, labels_complete=False, private=False,
+            layout=COLLECTION_LAYOUT, extra_copies=9, unfiled=10,
         )  # fmt: skip
         text = "\n".join(cli.report(result))
-        for figure in range(1, 9):
+        assert "laid out by collection" in text
+        for figure in range(1, 11):
             assert f": {figure}" in text
         assert "Warning: other accounts" in text
         assert "folder labels are not complete" in text
         assert result.problems == 2 + 3 + 4
+
+
+def collection(vault: Vault, name: str, parent: LabelNode | None = None) -> LabelNode:
+    """A collection made as the API makes one (the name as the owner typed it)."""
+    engine = create_vault_engine(vault.root / "vault.db")
+    try:
+        made = create_owner_label(engine, COLLECTION, name, None if parent is None else parent.id)
+    finally:
+        engine.dispose()
+    assert isinstance(made, LabelNode)
+    return made
+
+
+def collect(vault: Vault, document_id: str, *labels: LabelNode) -> None:
+    engine = create_vault_engine(vault.root / "vault.db")
+    try:
+        for label in labels:
+            assert assign_owner_label(engine, document_id, label.id, NOW) is True
+    finally:
+        engine.dispose()
+
+
+def by_collection(vault: Vault, target: Path, **kwargs: Any) -> ExportResult:
+    return export(vault, target, layout=COLLECTION_LAYOUT, **kwargs)
+
+
+def paths_of(target: Path) -> dict[str, list[str]]:
+    """Every path each document was written to, by its id."""
+    return {d["id"]: [f["path"] for f in d["files"]] for d in manifest(target)["documents"]}
+
+
+class TestTheCollectionLayout:
+    def test_a_document_in_several_collections_is_written_once_in_each(
+        self, vault: Vault, target: Path
+    ) -> None:
+        data = b"one document, two collections\n"
+        document = vault.add("plan.txt", ["Imported", "From"], data)
+        work, school = collection(vault, "Work"), collection(vault, "School")
+        collect(vault, document, work, school)
+        result = by_collection(vault, target)
+        assert (result.exported, result.extra_copies, result.unfiled) == (1, 1, 0)
+        assert result.layout == COLLECTION_LAYOUT
+        (entry,) = manifest(target)["documents"]
+        assert manifest(target)["layout"] == "collection"
+        # The library's order: by path as Windows compares names, so School before Work.
+        assert entry["files"] == [
+            {"path": "files/Collections/School/plan.txt", "collection_id": school.id},
+            {"path": "files/Collections/Work/plan.txt", "collection_id": work.id},
+        ]
+        assert entry["file"] == entry["files"][0]["path"]
+        for path in paths_of(target)[document]:
+            assert (target / path).read_bytes() == data
+        assert not (target / "files" / "Imported").exists()
+        (row,) = csv_rows(target)
+        assert json.loads(row["files"]) == entry["files"]
+
+    def test_a_document_in_no_collection_keeps_its_folders_under_unfiled(
+        self, vault: Vault, target: Path
+    ) -> None:
+        nested = vault.add("syllabus.txt", ["School", "CSE485"])
+        upload = vault.add("upload.txt")
+        result = by_collection(vault, target)
+        assert (result.exported, result.unfiled, result.extra_copies) == (2, 2, 0)
+        assert paths_of(target) == {
+            nested: ["files/Unfiled/School/CSE485/syllabus.txt"],
+            upload: ["files/Unfiled/upload.txt"],
+        }
+        entry = manifest(target)["documents"][0]
+        assert entry["files"][0]["collection_id"] is None
+        assert sorted(p.name for p in (target / "files").iterdir()) == ["Collections", "Unfiled"]
+
+    def test_an_empty_vault_has_both_top_folders_and_nothing_else(
+        self, vault: Vault, target: Path
+    ) -> None:
+        assert by_collection(vault, target).exported == 0
+        assert sorted(p.name for p in (target / "files").rglob("*")) == ["Collections", "Unfiled"]
+
+    def test_a_nested_collection_is_a_nested_folder(self, vault: Vault, target: Path) -> None:
+        school = collection(vault, "School")
+        course = collection(vault, "CSE485", school)
+        week = collection(vault, "Week 1", course)
+        both = vault.add("both.txt")
+        deep = vault.add("deep.txt")
+        collect(vault, both, school, course)
+        collect(vault, deep, week)
+        result = by_collection(vault, target)
+        assert result.extra_copies == 1
+        assert paths_of(target) == {
+            both: ["files/Collections/School/both.txt", "files/Collections/School/CSE485/both.txt"],
+            deep: ["files/Collections/School/CSE485/Week 1/deep.txt"],
+        }
+
+    def test_a_collection_named_like_a_top_folder_stays_inside_collections(
+        self, vault: Vault, target: Path
+    ) -> None:
+        unfiled_collection = collection(vault, "unfiled")
+        named = collection(vault, "Collections")
+        inside = vault.add("inside.txt")
+        loose = vault.add("loose.txt")
+        collect(vault, inside, unfiled_collection, named)
+        by_collection(vault, target)
+        assert paths_of(target) == {
+            inside: [
+                "files/Collections/Collections/inside.txt",
+                "files/Collections/unfiled/inside.txt",
+            ],
+            loose: ["files/Unfiled/loose.txt"],
+        }
+        assert sorted(p.name for p in (target / "files").iterdir()) == ["Collections", "Unfiled"]
+
+    def test_collection_names_are_made_safe_and_never_merged(
+        self, vault: Vault, target: Path
+    ) -> None:
+        device, colon, question = (collection(vault, n) for n in ("CON", "a:b", "a?b"))
+        long = collection(vault, "L" * 200)
+        document = vault.add("nul.txt")
+        collect(vault, document, device, colon, question, long)
+        result = by_collection(vault, target)
+        assert result.extra_copies == 3
+        paths = paths_of(target)[document]
+        assert paths[:3] == [
+            "files/Collections/a_b/_nul.txt",
+            "files/Collections/a_b (2)/_nul.txt",
+            "files/Collections/_CON/_nul.txt",
+        ]
+        folder = paths[3].split("/")[2]
+        assert folder == "L" * units(folder)
+        assert units(folder) <= export_module.COMPONENT_UNITS
+        ids = [f["collection_id"] for f in manifest(target)["documents"][0]["files"]]
+        assert set(ids) == {device.id, colon.id, question.id, long.id}
+
+    def test_names_that_differ_only_in_case_collide_in_a_collection(
+        self, vault: Vault, target: Path
+    ) -> None:
+        reports = collection(vault, "Reports")
+        inner = collection(vault, "q1", reports)
+        first = vault.add("Notes.txt", ["one"])
+        second = vault.add("NOTES.TXT", ["two"])
+        file_named_like_folder = vault.add("Q1")
+        in_inner = vault.add("x.txt")
+        collect(vault, first, reports)
+        collect(vault, second, reports)
+        collect(vault, file_named_like_folder, reports)
+        collect(vault, in_inner, inner)
+        result = by_collection(vault, target)
+        assert result.renamed == 1  # a document's numbered name; the folder's is not counted
+        assert paths_of(target) == {
+            first: ["files/Collections/Reports/Notes.txt"],
+            second: ["files/Collections/Reports/NOTES (2).TXT"],
+            file_named_like_folder: ["files/Collections/Reports/Q1"],
+            in_inner: ["files/Collections/Reports/q1 (2)/x.txt"],
+        }
+
+    def test_the_trash_is_left_out_unless_asked_for(self, vault: Vault, target: Path) -> None:
+        work = collection(vault, "Work")
+        kept, trashed = vault.add("kept.txt"), vault.add("trashed.txt")
+        collect(vault, kept, work)
+        collect(vault, trashed, work)
+        vault.trash(trashed)
+        result = by_collection(vault, target)
+        assert (result.exported, result.trash_left_out) == (1, 1)
+        assert paths_of(target) == {kept: ["files/Collections/Work/kept.txt"]}
+        other = target.parent / "with-trash"
+        result = by_collection(vault, other, include_trash=True)
+        assert (result.exported, result.trash_left_out) == (2, 0)
+        assert paths_of(other)[trashed] == ["files/Collections/Work/trashed.txt"]
+
+    def test_only_accepted_collections_place_a_document(self, vault: Vault, target: Path) -> None:
+        rejected, tag = collection(vault, "Rejected"), None
+        engine = create_vault_engine(vault.root / "vault.db")
+        try:
+            tag = create_owner_label(engine, TAG, "A tag", None)
+        finally:
+            engine.dispose()
+        assert isinstance(tag, LabelNode)
+        document = vault.add("x.txt", ["Folder"])
+        collect(vault, document, rejected, tag)
+        with sqlite3.connect(vault.root / "vault.db") as connection:
+            connection.execute(
+                "UPDATE document_labels SET status = 'rejected' WHERE label_id = ?", (rejected.id,)
+            )
+        connection.close()
+        result = by_collection(vault, target)
+        assert result.unfiled == 1
+        assert paths_of(target)[document] == ["files/Unfiled/Folder/x.txt"]
+        # The manifest's labels still list both, as the library holds them.
+        kinds = {label["kind"] for label in manifest(target)["documents"][0]["labels"]}
+        assert kinds == {"folder", COLLECTION, TAG}
+
+    def test_a_damaged_original_leaves_none_of_its_copies(self, vault: Vault, target: Path) -> None:
+        work, school = collection(vault, "Work"), collection(vault, "School")
+        damaged = vault.add("x.txt", data=b"first\n")
+        after = vault.add("x.txt", data=b"second\n")
+        collect(vault, damaged, work, school)
+        collect(vault, after, work)
+        blob = vault.store.find(sha(b"first\n"))
+        assert blob is not None
+        blob.chmod(0o644)
+        blob.write_bytes(b"FIRST\n")
+        result = by_collection(vault, target)
+        assert (result.exported, result.damaged, result.extra_copies) == (1, 1, 0)
+        documents = {d["id"]: d for d in manifest(target)["documents"]}
+        assert (documents[damaged]["file"], documents[damaged]["files"]) == (None, [])
+        assert paths_of(target)[after] == ["files/Collections/Work/x.txt"]  # the freed name
+        assert sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file()) == [
+            str(Path("files/Collections/Work/x.txt")), "manifest.csv", "manifest.json",
+        ]  # fmt: skip
+
+    def test_an_unreadable_original_leaves_none_of_its_copies(
+        self, vault: Vault, target: Path
+    ) -> None:
+        document = vault.add("held.txt")
+        collect(vault, document, collection(vault, "A"), collection(vault, "B"))
+        real_open = Path.open
+        calls = []
+
+        def second_fails(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path.parent.parent.name == "blobs" or "blobs" in path.parts:
+                calls.append(path)
+                if len(calls) == 2:
+                    raise PermissionError("held")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", second_fails):
+            result = by_collection(vault, target)
+        assert (result.exported, result.unreadable) == (0, 1)
+        assert not [p for p in target.rglob("*") if p.is_file() and p.parent.name != target.name]
+
+    def test_every_path_fits_in_max_path(self, vault: Vault, target: Path) -> None:
+        parent = None
+        for level in range(12):
+            parent = collection(vault, f"level {level} " + "y" * 60, parent)
+        assert parent is not None
+        for n in range(3):
+            document = vault.add("z" * 300 + f"{n}.txt")
+            collect(vault, document, parent)
+        result = by_collection(vault, target)
+        assert (result.exported, result.placed_higher) == (3, 3)
+        for path in target.rglob("*"):
+            limit = MAX_FOLDER_PATH if path.is_dir() else MAX_FILE_PATH
+            assert units(str(path)) <= limit
+        for paths in paths_of(target).values():
+            assert paths[0].startswith("files/Collections/level 0 ")  # never above Collections
+
+    def test_a_target_too_long_for_the_top_folders_is_refused(
+        self, vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(export_module, "COLLECTIONS_FOLDER", "C" * 40)
+        target = tmp_path / ("t" * max(1, 190 - units(str(tmp_path))))
+        assert export(vault, target).exported == 0  # the folder layout still fits
+        with pytest.raises(ExportError, match="too long"):
+            by_collection(vault, tmp_path / ("u" * max(1, 190 - units(str(tmp_path)))))
+
+    def test_the_layout_refuses_top_folders_without_room(self, tmp_path: Path) -> None:
+        with pytest.raises(ExportError, match="too long"):
+            export_module._Layout(tmp_path / "files", 200, ("C" * 40,))
+
+    def test_a_layout_this_program_does_not_write_is_refused(
+        self, vault: Vault, target: Path
+    ) -> None:
+        with pytest.raises(ExportError, match="folder or collection") as raised:
+            export(vault, target, layout=PRIVATE_NAME)
+        assert PRIVATE_NAME not in str(raised.value)
+        assert not target.parent.exists()
+
+    def test_the_same_vault_always_gives_the_same_paths(self, vault: Vault, target: Path) -> None:
+        work = collection(vault, "Work")
+        for _ in range(3):
+            collect(vault, vault.add("same.txt", ["Same"]), work)
+        vault.add("same.txt", ["Same"])
+        by_collection(vault, target)
+        by_collection(vault, target.parent / "again")
+        assert paths_of(target) == paths_of(target.parent / "again")
+
+    def test_the_folder_layout_lists_its_one_file_too(self, vault: Vault, target: Path) -> None:
+        document = vault.add("x.txt", ["Kept"])
+        collect(vault, document, collection(vault, "Ignored here"))
+        result = export(vault, target)
+        assert (result.layout, result.extra_copies, result.unfiled) == ("folder", 0, 0)
+        assert manifest(target)["layout"] == "folder"
+        (entry,) = manifest(target)["documents"]
+        assert entry["files"] == [{"path": "files/Kept/x.txt", "collection_id": None}]
+        (row,) = csv_rows(target)
+        assert json.loads(row["files"]) == entry["files"]
+
+
+def test_the_launcher_offers_exactly_the_layouts_the_backend_writes() -> None:
+    """``vault.ps1 export -Layout`` checks its value against its own list, so the list must be
+    ``LAYOUTS``: a layout missing there could not be chosen, one extra would fail in the backend."""
+    launcher = Path(__file__).resolve().parents[3] / "vault.ps1"
+    found = re.search(
+        r"^\$script:ExportLayouts = @\(([^)]*)\)\r?$", launcher.read_text("utf-8"), re.M
+    )
+    assert found is not None
+    assert tuple(re.findall(r"'([a-z]+)'", found.group(1))) == LAYOUTS
