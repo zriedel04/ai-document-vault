@@ -5,6 +5,7 @@ Every vault, backup and target is a temporary folder with synthetic documents.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -25,6 +26,7 @@ from vault.db.migrate import upgrade_to_latest
 from vault.ingest.importer import Importer, ImportRequest
 from vault.main import create_app
 from vault.storage import acl
+from vault.storage import backup as backup_module
 from vault.storage import restore as restore_module
 from vault.storage.backup import BackupError, run_backup
 from vault.storage.blobs import READ_ONLY, BlobIntegrityError, BlobStore
@@ -115,6 +117,15 @@ def rewrite(path: Path, data: bytes) -> None:
     path.chmod(0o644)
     path.write_bytes(data)
     path.chmod(READ_ONLY)
+
+
+# Each way an operating system refuses to open a file for writing in a folder that cannot be
+# written: access denied (a share, Windows), not permitted, and a read-only file system.
+READ_ONLY_ERRORS = [
+    pytest.param(PermissionError(errno.EACCES, "read-only"), id="EACCES"),
+    pytest.param(PermissionError(errno.EPERM, "read-only"), id="EPERM"),
+    pytest.param(OSError(errno.EROFS, "read-only file system"), id="EROFS"),
+]
 
 
 class TestARestore:
@@ -401,6 +412,109 @@ class TestNothingHalfRestoredIsLeft:
             assert not work.exists()
 
 
+class TestABackupMeanwhile:
+    """The restore holds the backup folder's lock (``backup.lock``) from choosing the snapshot to
+    the end, so a backup's retention cannot remove the snapshot while it is read. Neither waits
+    for the other: whichever comes second is refused at once."""
+
+    def test_a_restore_while_a_backup_runs_is_refused_and_writes_nothing(
+        self, backup: Path, target: Path
+    ) -> None:
+        with (
+            backup_module.target_lock(backup),
+            pytest.raises(BackupError, match="a backup into this backup folder is running"),
+        ):
+            run_restore(backup, target)
+        assert not target.exists()
+        assert work_folders(target.parent) == []
+
+    def test_a_backup_while_a_restore_runs_is_refused_and_removes_nothing(
+        self, vault: Path, backup: Path, snapshot: Path, target: Path
+    ) -> None:
+        """Codex's case: a second backup on the same UTC day would remove the first by retention
+        while ``restore -From <backup folder>`` reads it."""
+        real = restore_module._restore_into
+        refused: list[str] = []
+
+        def meanwhile(work: Path, source: Path) -> RestoreResult:
+            try:
+                run_backup(vault, backup, now=clock(START + timedelta(hours=1)))
+            except BackupError as error:
+                refused.append(str(error))
+            return real(work, source)
+
+        with mock.patch.object(restore_module, "_restore_into", meanwhile):
+            result = run_restore(backup, target)
+        assert refused == [backup_module.BACKUP_BUSY]
+        assert (result.snapshot, result.problems) == (snapshot.name, 0)
+        assert (result.token_state, result.config) == ("restored", True)
+        assert [p.name for p in (backup / "snapshots").iterdir()] == [snapshot.name]
+        # Once the restore has ended, the same backup runs and retention replaces the snapshot.
+        later = run_backup(vault, backup, now=clock(START + timedelta(hours=1)))
+        assert (later.removed, later.problems) == (1, 0)
+
+    @pytest.mark.parametrize("name", ["vault.db", "local-token", "config.toml"])
+    def test_a_snapshot_file_removed_during_the_restore_fails_it(
+        self, snapshot: Path, target: Path, name: str
+    ) -> None:
+        real = restore_module._make_private
+
+        def remove_then(work: Path) -> None:
+            (snapshot / name).chmod(0o600)
+            (snapshot / name).unlink()
+            real(work)
+
+        with (
+            mock.patch.object(restore_module, "_make_private", remove_then),
+            pytest.raises(RestoreError, match="removed while the restore read it"),
+        ):
+            run_restore(snapshot, target)
+        assert not target.exists()
+        assert work_folders(target.parent) == []
+
+    @pytest.mark.parametrize("refusal", READ_ONLY_ERRORS)
+    def test_a_backup_folder_that_cannot_be_written_is_restored_from(
+        self, refusal: OSError, backup: Path, snapshot: Path, target: Path
+    ) -> None:
+        """A read-only share or medium: the lock file is there and is locked read-only."""
+        real_open = os.open
+
+        def read_only(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if Path(path).parent == backup and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                raise refusal
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("os.open", read_only):
+            result = run_restore(backup, target)
+            assert result.snapshot == snapshot.name
+            # And it still keeps a backup out, from another handle, while it holds the lock.
+            with (
+                backup_module.target_lock(backup, busy="held"),
+                pytest.raises(BackupError, match="held"),
+                backup_module.target_lock(backup, busy="held"),
+            ):
+                pass  # pragma: no cover - the second lock is refused
+
+    @pytest.mark.parametrize("refusal", READ_ONLY_ERRORS)
+    def test_a_backup_folder_that_cannot_be_written_and_has_no_lock_file_is_refused(
+        self, refusal: OSError, backup: Path, target: Path
+    ) -> None:
+        (backup / "backup.lock").unlink()
+        real_open = os.open
+
+        def read_only(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if Path(path).parent == backup and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                raise refusal
+            return real_open(path, flags, *args, **kwargs)
+
+        with (
+            mock.patch("os.open", read_only),
+            pytest.raises(BackupError, match="lock file could not be made"),
+        ):
+            run_restore(backup, target)
+        assert not target.exists()
+
+
 class TestTheSourceAndTargetChecks:
     def test_a_relative_path_is_refused(self, snapshot: Path, target: Path) -> None:
         with pytest.raises(BackupError, match="absolute"):
@@ -411,6 +525,18 @@ class TestTheSourceAndTargetChecks:
     def test_a_folder_that_is_not_a_backup_is_refused(self, vault: Path, target: Path) -> None:
         with pytest.raises(RestoreError, match="neither a backup folder"):
             run_restore(vault, target)
+        assert not (vault / "backup.lock").exists()  # nothing written into a folder not a backup
+
+    @pytest.mark.parametrize("name", ["2099-02-30T000000Z", "2099-13-01T000000Z"])
+    def test_a_folder_named_like_a_newer_snapshot_is_never_chosen(
+        self, backup: Path, snapshot: Path, target: Path, name: str
+    ) -> None:
+        impossible = backup / "snapshots" / name
+        impossible.mkdir()
+        (impossible / "vault.db").write_bytes(b"not a database")
+        assert run_restore(backup, target).snapshot == snapshot.name
+        with pytest.raises(RestoreError, match="neither a backup folder"):
+            restore_module.find_snapshot(impossible)
 
     def test_a_missing_source_is_refused(self, tmp_path: Path, target: Path) -> None:
         with pytest.raises(RestoreError, match="not found"):

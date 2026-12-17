@@ -2,7 +2,8 @@
 
 The source is one snapshot of a backup folder (:mod:`vault.storage.backup`), named by its folder
 (``<backup>/snapshots/<time>``), or the backup folder itself, which means its latest complete
-snapshot (the newest folder with a ``vault.db``). The target is a vault folder that does not exist
+snapshot (the newest folder with a ``vault.db`` whose name is a snapshot's,
+``backup.snapshot_time``). The target is a vault folder that does not exist
 yet or is empty: a restore never writes over a vault, or into any folder that holds something.
 
 Everything is written into a new folder beside the target, named ``.vault-restore-<random>``, and
@@ -37,6 +38,14 @@ them in the snapshot) and come back with it; ``index.db`` and ``derived/`` have 
 there is nothing to queue. The first start of the app on the new folder creates its other folders,
 migrates an older database, queues again any job the snapshot caught running and seals the store.
 
+A backup into the same folder could remove the snapshot by retention while it is read, so the
+restore holds the backup folder's lock (``backup.target_lock``, ``backup.lock``) from listing its
+snapshots until the restored vault has its name, past the last read of the snapshot; a backup
+started meanwhile is refused at once, and a restore started while a backup runs is refused the same
+way (neither waits: run the other again when the first has ended). A file of the snapshot that was
+there when the restore started and is gone when it is read (removed by something other than a
+backup) stops the restore: it is never restored silently without it.
+
 The same checks as the backup's apply (``backup.check_place``): no link or junction on the way to
 the source or the target, and no link anywhere a file is read (the blob store's own checks); a
 target inside the backup folder, inside a vault folder that already holds files, or inside a Git
@@ -70,7 +79,6 @@ from vault.storage.backup import (
     DATABASE,
     OWNER_ONLY_WRITABLE,
     SNAPSHOTS,
-    STAMP,
     TOKEN,
     TOKEN_MAX_BYTES,
     BackupError,
@@ -78,6 +86,8 @@ from vault.storage.backup import (
     check_place,
     checked_blob_rows,
     open_real_file,
+    snapshot_time,
+    target_lock,
 )
 from vault.storage.blobs import (
     WRITABLE,
@@ -109,7 +119,7 @@ class RestoreError(BackupError):
 
 @dataclass(frozen=True)
 class RestoreResult:
-    snapshot: str  # the snapshot folder's name, a time (checked with ``STAMP``)
+    snapshot: str  # the snapshot folder's name, a time (``backup.snapshot_time``)
     restored: int  # blobs copied and verified
     missing: int  # blobs the snapshot lists that the backup does not hold
     damaged: int  # blobs whose bytes or row do not match their hash, not restored
@@ -127,15 +137,37 @@ def _same_name(name: str, expected: str) -> bool:
     return os.path.normcase(name) == os.path.normcase(expected)
 
 
+RESTORE_BUSY: Final = (
+    "a backup into this backup folder is running, and it may remove the snapshot to restore; "
+    "wait for it and try again"
+)
+VANISHED: Final = (
+    "a file of the snapshot was removed while the restore read it; nothing was restored, try again"
+)
+
+
+def _names_a_snapshot(source: Path) -> bool:
+    return snapshot_time(source.name) is not None and _same_name(source.parent.name, SNAPSHOTS)
+
+
+def backup_folder_of(source: Path) -> Path:
+    """The backup folder ``source`` belongs to (checked as :func:`find_snapshot` checks it): the
+    folder above ``snapshots`` for a snapshot, else ``source`` itself. The restore locks it."""
+    source = check_place(source, noun="backup folder", git=False)
+    return source.parent.parent if _names_a_snapshot(source) else source
+
+
 def find_snapshot(source: Path) -> Path:
     """The snapshot folder ``source`` names: a snapshot itself (``.../snapshots/<time>``), or a
     backup folder, meaning its latest complete snapshot. ``RestoreError`` if it is neither, if the
-    snapshot did not finish (no ``vault.db``) or if its backup has no blob store."""
+    snapshot did not finish (no ``vault.db``) or if its backup has no blob store. Only a name the
+    backup writes (``backup.snapshot_time``) is a snapshot: ``2026-02-30T000000Z`` is not, so it
+    is never chosen as the newest."""
     source = check_place(source, noun="backup folder", git=False)
     if not _is_real_dir(_lstat(source)):
         msg = "the backup folder or snapshot to restore from was not found"
         raise RestoreError(msg)
-    if STAMP.fullmatch(source.name) and _same_name(source.parent.name, SNAPSHOTS):
+    if _names_a_snapshot(source):
         snapshot = source
     else:
         snapshots = source / SNAPSHOTS
@@ -148,7 +180,7 @@ def find_snapshot(source: Path) -> Path:
         complete = sorted(
             entry
             for entry in snapshots.iterdir()
-            if STAMP.fullmatch(entry.name)
+            if snapshot_time(entry.name) is not None
             and _is_real_dir(_lstat(entry))
             and _is_real_file(_lstat(entry / DATABASE))
         )
@@ -347,11 +379,14 @@ def _move_into_place(work: Path, target: Path) -> None:
 
 
 def _restore_into(work: Path, snapshot: Path) -> RestoreResult:
+    """Copy the snapshot into ``work``. Run under the backup folder's lock. The snapshot's own
+    files that are there now must still be there when each is read (``VANISHED`` otherwise): a
+    restore without the token or the settings it should have had must never look complete."""
+    present = {name for name in (DATABASE, TOKEN, CONFIG) if _lstat(snapshot / name) is not None}
     _make_private(work)
     database = open_real_file(snapshot / DATABASE, "the snapshot's database")
-    if database is None:  # pragma: no cover - removed since find_snapshot looked
-        msg = "this snapshot did not finish (it has no vault.db); choose another one"
-        raise RestoreError(msg)
+    if database is None:
+        raise RestoreError(VANISHED)
     with database:
         _copy_stream(database, work / DATABASE, FILE_MODES[DATABASE])
     try:
@@ -369,6 +404,8 @@ def _restore_into(work: Path, snapshot: Path) -> RestoreResult:
         msg = "a folder of a blob store is a link or not a folder; nothing was restored"
         raise RestoreError(msg) from None
     token = _read_small(snapshot / TOKEN, "the snapshot's token file", TOKEN_MAX_BYTES)
+    if token is None and TOKEN in present:
+        raise RestoreError(VANISHED)
     state: TokenState = "absent"
     if token is not None:
         # Start-up's own rule: a token it would refuse is left out, and the server makes a new one.
@@ -377,6 +414,8 @@ def _restore_into(work: Path, snapshot: Path) -> RestoreResult:
             _write(token, work / TOKEN)
             state = "restored"
     config = _read_small(snapshot / CONFIG, "the snapshot's settings file", CONFIG_MAX_BYTES)
+    if config is None and CONFIG in present:
+        raise RestoreError(VANISHED)
     if config is not None:
         if len(config) > CONFIG_MAX_BYTES:
             msg = (
@@ -401,22 +440,30 @@ def _restore_into(work: Path, snapshot: Path) -> RestoreResult:
 def run_restore(source: Path, target: Path, *, vault_root: Path | None = None) -> RestoreResult:
     """Restore the snapshot ``source`` names into the new vault folder ``target`` (see the module
     docstring). ``vault_root`` is the vault the settings name, if any, kept apart from the target
-    while it holds files."""
-    snapshot = find_snapshot(source)
-    target = check_restore_target(target, snapshot.parent.parent, vault_root)
-    parent = target.parent
-    if _lstat(parent) is None:
-        parent.mkdir(parents=True, exist_ok=True)
-    if not _is_real_dir(_lstat(parent)):  # pragma: no cover - check_place refused it already
-        msg = "the folder that should hold the restore target is not a folder (or is a link)"
-        raise RestoreError(msg)
-    work = parent / f"{WORK_PREFIX}{uuid.uuid4().hex}"
-    work.mkdir()
-    try:
-        result = _restore_into(work, snapshot)
-        _sync_folders(work)
-        _move_into_place(work, target)
-    except BaseException:
-        _remove_tree(work)
-        raise
+    while it holds files.
+
+    The backup folder's lock is held from choosing the snapshot until the restored vault has its
+    name, so no backup's retention can remove the snapshot meanwhile (``RESTORE_BUSY`` at once if a
+    backup holds it)."""
+    # First without the lock, only to refuse a source that is not a backup before anything is
+    # written into it (the lock file); the choice that counts is made again under the lock.
+    find_snapshot(source)
+    with target_lock(backup_folder_of(source), busy=RESTORE_BUSY):
+        snapshot = find_snapshot(source)
+        target = check_restore_target(target, snapshot.parent.parent, vault_root)
+        parent = target.parent
+        if _lstat(parent) is None:
+            parent.mkdir(parents=True, exist_ok=True)
+        if not _is_real_dir(_lstat(parent)):  # pragma: no cover - check_place refused it already
+            msg = "the folder that should hold the restore target is not a folder (or is a link)"
+            raise RestoreError(msg)
+        work = parent / f"{WORK_PREFIX}{uuid.uuid4().hex}"
+        work.mkdir()
+        try:
+            result = _restore_into(work, snapshot)
+            _sync_folders(work)
+            _move_into_place(work, target)
+        except BaseException:
+            _remove_tree(work)
+            raise
     return replace(result, leftovers=_count_leftovers(parent, work))
