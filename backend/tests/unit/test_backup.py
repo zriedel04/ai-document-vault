@@ -1749,8 +1749,10 @@ class TestOnlyNamesTheBackupWritesAreActedOn:
     ) -> None:
         folder = fake_snapshot(target, name)
         (folder / "config.toml").chmod(0o644)
+        before = mode_of(folder / "config.toml")  # 0o666 on Windows, which has no group bits
+        assert before & stat.S_IWUSR
         result = backup(vault, target)
-        assert mode_of(folder / "config.toml") == 0o644
+        assert mode_of(folder / "config.toml") == before
         assert (result.cleaned, result.foreign) == (0, 1)
 
     def test_a_hard_link_in_a_folder_named_like_a_snapshot_does_not_stop_the_run(
