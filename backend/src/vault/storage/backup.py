@@ -64,6 +64,7 @@ text: no file name, hash or path appears in them.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import sqlite3
@@ -268,7 +269,11 @@ def _open_lock(path: Path, *, existed: bool) -> int:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
         return os.open(path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
-    except PermissionError:
+    except OSError as error:
+        # A folder that cannot be written: refused access (EACCES, EPERM: a share, Windows) or a
+        # read-only file system (EROFS, which is not a PermissionError).
+        if not isinstance(error, PermissionError) and error.errno != errno.EROFS:
+            raise
         if not existed:
             msg = (
                 "the backup folder's lock file could not be made (a folder that cannot be "

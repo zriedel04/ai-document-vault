@@ -5,6 +5,7 @@ Every vault, backup and target is a temporary folder with synthetic documents.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -116,6 +117,15 @@ def rewrite(path: Path, data: bytes) -> None:
     path.chmod(0o644)
     path.write_bytes(data)
     path.chmod(READ_ONLY)
+
+
+# Each way an operating system refuses to open a file for writing in a folder that cannot be
+# written: access denied (a share, Windows), not permitted, and a read-only file system.
+READ_ONLY_ERRORS = [
+    pytest.param(PermissionError(errno.EACCES, "read-only"), id="EACCES"),
+    pytest.param(PermissionError(errno.EPERM, "read-only"), id="EPERM"),
+    pytest.param(OSError(errno.EROFS, "read-only file system"), id="EROFS"),
+]
 
 
 class TestARestore:
@@ -462,15 +472,16 @@ class TestABackupMeanwhile:
         assert not target.exists()
         assert work_folders(target.parent) == []
 
+    @pytest.mark.parametrize("refusal", READ_ONLY_ERRORS)
     def test_a_backup_folder_that_cannot_be_written_is_restored_from(
-        self, backup: Path, snapshot: Path, target: Path
+        self, refusal: OSError, backup: Path, snapshot: Path, target: Path
     ) -> None:
         """A read-only share or medium: the lock file is there and is locked read-only."""
         real_open = os.open
 
         def read_only(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             if Path(path).parent == backup and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
-                raise PermissionError(13, "read-only")
+                raise refusal
             return real_open(path, flags, *args, **kwargs)
 
         with mock.patch("os.open", read_only):
@@ -484,15 +495,16 @@ class TestABackupMeanwhile:
             ):
                 pass  # pragma: no cover - the second lock is refused
 
+    @pytest.mark.parametrize("refusal", READ_ONLY_ERRORS)
     def test_a_backup_folder_that_cannot_be_written_and_has_no_lock_file_is_refused(
-        self, backup: Path, target: Path
+        self, refusal: OSError, backup: Path, target: Path
     ) -> None:
         (backup / "backup.lock").unlink()
         real_open = os.open
 
         def read_only(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             if Path(path).parent == backup and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
-                raise PermissionError(13, "read-only")
+                raise refusal
             return real_open(path, flags, *args, **kwargs)
 
         with (
