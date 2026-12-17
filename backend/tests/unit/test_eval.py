@@ -23,10 +23,11 @@ from vault import eval as cli
 from vault.jobs import sandbox
 from vault.jobs.sandbox import SandboxChildError
 from vault.retrieval import evaluation
-from vault.retrieval.evaluation import Evaluation, evaluate
+from vault.retrieval.answer_ranking import MAX_QUESTION_TERMS
+from vault.retrieval.evaluation import EvalError, Evaluation, evaluate
 
 PRIVATE = ("Jane", "Doe", "zebra", "aardvark", "pelican", "ibis", "Patient")
-LONG = " ".join(f"zebra{n}" for n in range(20))  # more terms than search takes
+LONG = " ".join(f"zebra{n}" for n in range(20))  # more terms than search takes, fewer than Ask
 
 
 def _docx(text: str) -> bytes:
@@ -206,6 +207,42 @@ class TestScores:
         assert scores.hit_at_1_questions == 1
         _consistent(result.as_json())
 
+    def test_ask_mode_ranks_by_any_term_as_ask_the_vault_does(
+        self, corpus: tuple[Path, Path]
+    ) -> None:
+        result = evaluate(*corpus, mode="ask")
+        assert result.search == "ask"
+        # The documents and the questions that can be scored do not depend on the mode.
+        assert (result.documents.indexed, result.questions.scored) == (4, 6)
+        # Ask takes more terms than search, so the long question is searched, and finds nothing
+        # (``zebra0`` is not ``zebra``): still a miss, but not a refusal.
+        assert len(LONG.split()) <= MAX_QUESTION_TERMS
+        assert result.questions.queries_refused == 0
+        # "zebra aardvark" needs no document holding both words: alpha.txt is found at rank 1.
+        assert result.scores.recall_at_10 == pytest.approx(5 / 6)
+        assert result.scores.mrr_at_10 == pytest.approx(5 / 6)
+        assert result.scores.hit_at_1 == 1.0
+        _consistent(result.as_json())
+
+    def test_a_question_over_asks_limits_is_a_refused_miss_in_ask_mode(
+        self, tmp_path: Path
+    ) -> None:
+        many = " ".join(["zebra"] * (MAX_QUESTION_TERMS + 1))
+        result = evaluate(*_write_corpus(tmp_path, [_question("q", many, ALPHA)]), mode="ask")
+        assert result.questions.queries_refused == 1
+        assert result.scores.recall_at_10 == 0.0
+
+    def test_a_question_with_no_letter_or_digit_finds_nothing_in_ask_mode(
+        self, tmp_path: Path
+    ) -> None:
+        result = evaluate(*_write_corpus(tmp_path, [_question("q", "?!", ALPHA)]), mode="ask")
+        assert (result.questions.scored, result.questions.queries_refused) == (1, 0)
+        assert result.scores.recall_at_10 == 0.0
+
+    def test_an_unknown_mode_is_refused_before_anything_is_read(self, tmp_path: Path) -> None:
+        with pytest.raises(EvalError, match=r"^the search mode must be keyword or ask$"):
+            evaluate(tmp_path / "missing", tmp_path / "missing.yaml", mode="Jane-Doe")
+
     def test_a_passage_no_chunk_holds_is_counted(self, tmp_path: Path) -> None:
         mistyped = [_question("q", "zebra report", (ALPHA[0], "The zebra report is late."))]
         result = evaluate(*_write_corpus(tmp_path, mistyped))
@@ -306,6 +343,18 @@ class TestCommandLine:
         _assert_private(report.read_text(encoding="utf-8"))
         assert b"\r\n" not in report.read_bytes()
 
+    def test_ask_mode_is_chosen_on_the_command_line(
+        self, corpus: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, output = _run(
+            capsys, "--search", "ask", "--corpus", str(corpus[0]), "--questions", str(corpus[1])
+        )
+        assert code == 0
+        assert "ask search" in output
+        assert "up to 3 chunks per document, any term" in output
+        assert "Recall@10: 0.833" in output
+        _assert_private(output)
+
     def test_no_scores_are_printed_as_none_scored(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -315,13 +364,15 @@ class TestCommandLine:
         assert "Recall@10: none scored" in output
         assert "Hit@1: no find-the-document question was scored" in output
 
+    @pytest.mark.parametrize("mode", ["keyword", "ask"])
     def test_the_public_demo_corpus_runs(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self, mode: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         report = tmp_path / "report.json"
-        code, _output = _run(capsys, "--json", str(report))
+        code, _output = _run(capsys, "--search", mode, "--json", str(report))
         assert code == 0
         written = json.loads(report.read_text(encoding="utf-8"))
+        assert written["search"] == mode
         _consistent(written)
         assert written["questions"]["total"] == 60
         assert written["documents"]["indexed"] > 0
@@ -365,8 +416,8 @@ class TestCommandLine:
         report = tmp_path / "Jane-Doe-report.json"
         real = evaluation.evaluate
 
-        def and_then_a_file(corpus_dir: Path, questions: Path) -> Evaluation:
-            result = real(corpus_dir, questions)
+        def and_then_a_file(corpus_dir: Path, questions: Path, *, mode: str) -> Evaluation:
+            result = real(corpus_dir, questions, mode=mode)
             report.write_text("theirs", encoding="utf-8")
             return result
 
@@ -422,7 +473,7 @@ class TestCommandLine:
     def test_an_error_this_package_does_not_own_is_shown_by_its_class_only(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def fail(*_: object) -> None:
+        def fail(*_: object, **__: object) -> None:
             raise FileNotFoundError("/home/Jane-Doe/zebra.txt")
 
         monkeypatch.setattr(evaluation, "evaluate", fail)
@@ -450,7 +501,7 @@ class TestCommandLine:
     def test_an_interruption_is_fixed_text(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def interrupt(*_: object) -> None:
+        def interrupt(*_: object, **__: object) -> None:
             raise KeyboardInterrupt
 
         monkeypatch.setattr(evaluation, "evaluate", interrupt)
@@ -466,10 +517,10 @@ class TestCommandLine:
     ) -> None:
         real = evaluation.evaluate
 
-        def chatty(corpus_dir: Path, questions: Path) -> Evaluation:
+        def chatty(corpus_dir: Path, questions: Path, *, mode: str) -> Evaluation:
             logging.getLogger("some.library").error("token Jane Doe zebra")
             warnings.warn("Patient Jane Doe", UserWarning, stacklevel=1)
-            return real(corpus_dir, questions)
+            return real(corpus_dir, questions, mode=mode)
 
         monkeypatch.setattr(evaluation, "evaluate", chatty)
         code, output = _run(capsys, "--corpus", str(corpus[0]), "--questions", str(corpus[1]))
@@ -483,6 +534,7 @@ class TestCommandLine:
             ["--corpus"],  # a missing value
             ["--jsn", "Jane-Doe.json"],  # an unknown option
             ["--cor", "Jane-Doe"],  # an abbreviation
+            ["--search", "Jane-Doe"],  # a mode that does not exist
             ["--json", "Jane-Doe.json", "--json"],  # a missing value after a good one
         ],
     )

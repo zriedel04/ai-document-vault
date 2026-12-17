@@ -12,6 +12,7 @@ import anyio
 from fastapi import FastAPI
 
 from vault.api import (
+    ask,
     documents,
     errors,
     health,
@@ -21,6 +22,7 @@ from vault.api import (
     search,
     session,
     shutdown,
+    usage,
 )
 from vault.core.config import Settings, load_settings
 from vault.core.headers import SecurityHeadersMiddleware
@@ -58,7 +60,8 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
     are moved to ``blobs/orphans/``, vectors in ``index.db`` whose chunk is gone are removed (or a
     damaged ``index.db`` is emptied), jobs that a killed process left running are queued again,
     import sources recorded before folder labels existed get their labels (once) and documents
-    whose file properties were never read get a ``metadata`` job, all before the first request.
+    whose file properties were never read get a ``metadata`` job, and current versions whose pages
+    an older extractor version wrote get an ``extract`` job (once), all before the first request.
     The worker pool (``vault.jobs.worker``) starts with the server and is stopped when it shuts
     down. A bad vault folder (inside a Git repository, say) or a
     damaged blob store (the temporary folder is a link) or a link where ``index.db`` belongs stops
@@ -120,6 +123,9 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
         # Before any import can run: documents whose file properties were never read get a job.
         pending = metadata_stage.queue_pending(engine, queue)
         log_event(logger, "metadata.queued", jobs=metric(pending))
+        # Before any worker runs: versions whose pages an older extractor wrote are queued again.
+        outdated = extract_stage.queue_outdated(engine, queue)
+        log_event(logger, "extract.outdated", jobs=metric(outdated))
         importer = Importer(engine, blobs)
         # Only extraction (of the types with an extractor), DOCX and PDF file properties and
         # chunking have handlers so far; jobs of the other stages and types wait in the queue.
@@ -167,6 +173,7 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
     )
     # Before any route: a refused request is answered in fixed text, never with its own values.
     errors.install(app)
+    ask.install(app)
     app.state.settings = settings
     app.state.token = token
     app.state.engine = engine
@@ -175,12 +182,15 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
     app.state.importer = importer
     app.state.workers = workers
     app.state.upload_slots = anyio.Semaphore(imports.UPLOAD_SLOTS)
+    # One question at a time (``vault.api.ask``).
+    app.state.ask_slots = anyio.Semaphore(ask.ASK_SLOTS)
     # Set by ``python -m vault`` to ask uvicorn to stop (``POST /api/shutdown``); None otherwise.
     app.state.request_shutdown = None
     app.add_middleware(LocalSecurityMiddleware, token=token)
     # Added last, so it is outermost and its headers are on the refusals above as well.
     app.add_middleware(SecurityHeadersMiddleware)
     app.include_router(health.router, prefix="/api")
+    app.include_router(ask.router, prefix="/api")
     app.include_router(session.router, prefix="/api")
     app.include_router(documents.router, prefix="/api")
     app.include_router(imports.router, prefix="/api")
@@ -188,6 +198,7 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
     app.include_router(processing.router, prefix="/api")
     app.include_router(search.router, prefix="/api")
     app.include_router(shutdown.router, prefix="/api")
+    app.include_router(usage.router, prefix="/api")
     dist = settings.frontend.dist or DEFAULT_FRONTEND_DIST
     serving = serve_frontend and find_file(dist, INDEX) is not None
     if serving:

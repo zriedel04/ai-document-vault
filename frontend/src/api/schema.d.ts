@@ -4,6 +4,80 @@
  */
 
 export interface paths {
+    "/api/ai/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Usage
+         * @description The latest ledger rows, newest first (in the order they were written, by id), up to
+         *     ``limit`` (1 to 100, default 50). To read further, pass the page's ``next_before`` as
+         *     ``before``; rows written meanwhile do not shift the pages, as an offset would.
+         */
+        get: operations["read_usage_api_ai_usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ai/usage/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Usage Summary
+         * @description The calls of one UTC month (``month``, ``YYYY-MM``, from 2000-01 to 9999-12; left out, the
+         *     current month in UTC) added up by provider and task, and in all: calls, ``ok`` and ``error``
+         *     calls, input, cached and output tokens, and the estimated cost in whole nano-dollars with the
+         *     number of ``ok`` calls whose cost is unknown and so not in it. Added up in SQL over
+         *     ``ai_requests``, in one read snapshot, so the groups and the total agree.
+         */
+        get: operations["read_usage_summary_api_ai_usage_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask The Vault
+         * @description Answer ``question`` from the vault with validated citations, as Server-Sent Events.
+         *
+         *     The question is retrieved against, packed, passed through the egress gate (every provider
+         *     but the offline fake) and sent to the model that the ``answer`` route names, the
+         *     ``answer_deep`` route with ``deep``, or ``override``; one usage row is written per call. The
+         *     answer comes as one ``result`` event after the whole answer is validated, not token by token.
+         *     A failure after the request was accepted is an ``error`` event with fixed text. One question
+         *     runs at a time; the next waits. The question goes in the body, never in the address, and is
+         *     never logged.
+         */
+        post: operations["ask_the_vault_api_ask_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/documents": {
         parameters: {
             query?: never;
@@ -453,6 +527,221 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AnsweringEvent */
+        AnsweringEvent: {
+            data: components["schemas"]["AskAnswering"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "answering";
+        };
+        /**
+         * AskAnswer
+         * @description The validated answer. ``outcome`` ``no_passages`` or ``all_withheld`` means no model was
+         *     called: no segment, no source, no prompt and no usage row.
+         */
+        AskAnswer: {
+            /** Findings */
+            findings: components["schemas"]["AskFinding"][];
+            /** Insufficient Evidence */
+            insufficient_evidence: boolean;
+            /** Ledger Id */
+            ledger_id: number | null;
+            /** Missing */
+            missing: string | null;
+            /** Model */
+            model: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "answered" | "no_passages" | "all_withheld";
+            /** Prompt Id */
+            prompt_id: string | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "anthropic" | "openai" | "fake";
+            /** Segments */
+            segments: components["schemas"]["AskSegment"][];
+            /** Sources */
+            sources: components["schemas"]["AskSource"][];
+            /** Sources Found */
+            sources_found: number;
+            /** Sources Withheld */
+            sources_withheld: number;
+            /**
+             * Task
+             * @enum {string}
+             */
+            task: "answer" | "answer_deep";
+            /** Withheld */
+            withheld: components["schemas"]["AskWithheld"][];
+        };
+        /** AskAnswering */
+        AskAnswering: {
+            /** Model */
+            model: string;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "anthropic" | "openai" | "fake";
+            /** Sources */
+            sources: number;
+        };
+        /**
+         * AskCitation
+         * @description A label of a kept segment as the server resolved it (plan section 11).
+         */
+        AskCitation: {
+            /** Chunk Id */
+            chunk_id: number;
+            /** Chunk Ids */
+            chunk_ids: number[];
+            /** Document Id */
+            document_id: string;
+            /** Label */
+            label: string;
+            /** Page End */
+            page_end: number;
+            /** Page Start */
+            page_start: number;
+            /** Quote End */
+            quote_end: number | null;
+            /** Quote Start */
+            quote_start: number | null;
+            /** Verified */
+            verified: boolean;
+            /** Version Id */
+            version_id: string;
+        };
+        /**
+         * AskError
+         * @description Why the question was not answered: a fixed code and its fixed text, nothing from the
+         *     question or the vault.
+         */
+        AskError: {
+            /** Failure */
+            failure: components["schemas"]["AskFailure"] | "internal_error";
+            kind: components["schemas"]["ErrorKind"] | null;
+            /** Message */
+            message: string;
+            /** Retryable */
+            retryable: boolean;
+        };
+        /**
+         * AskEvent
+         * @description One Server-Sent Event of ``POST /api/ask``: sent as ``event: <event>`` and one ``data:``
+         *     line holding ``data`` as JSON.
+         */
+        AskEvent: components["schemas"]["RetrievingEvent"] | components["schemas"]["AnsweringEvent"] | components["schemas"]["ResultEvent"] | components["schemas"]["ErrorEvent"];
+        /**
+         * AskFailure
+         * @enum {string}
+         */
+        AskFailure: "invalid_question" | "no_route" | "invalid_choice" | "provider_unavailable" | "retrieval_failed" | "provider_error" | "cut_off" | "refused" | "bad_answer" | "ledger_failed";
+        /**
+         * AskFinding
+         * @description A rule the model's answer broke: the segment's place in the model's list and the label's
+         *     place in that segment (from 0), never text from the answer.
+         */
+        AskFinding: {
+            code: components["schemas"]["FindingCode"];
+            /** Message */
+            message: string;
+            /** Segment */
+            segment: number | null;
+            /** Source */
+            source: number | null;
+        };
+        /**
+         * AskRequest
+         * @description A question: exactly what :func:`vault.answers.ask.ask` takes. The question's own limits
+         *     (text, at most 2,000 characters and 64 terms) are the service's, answered as an ``error``
+         *     event with ``invalid_question``; a value of the wrong kind (a number for the question, the
+         *     text ``"true"`` for ``deep``) or an unknown key is the fixed-text 422.
+         */
+        AskRequest: {
+            /**
+             * Deep
+             * @default false
+             */
+            deep: boolean;
+            override?: components["schemas"]["ModelChoice"] | null;
+            /** Question */
+            question: string;
+        };
+        /** AskRetrieving */
+        AskRetrieving: Record<string, never>;
+        /** AskSegment */
+        AskSegment: {
+            /** Citations */
+            citations: components["schemas"]["AskCitation"][];
+            /** Quote */
+            quote: string | null;
+            status: components["schemas"]["SegmentStatus"];
+            /** Text */
+            text: string;
+        };
+        /**
+         * AskSource
+         * @description A passage exactly as it was sent to the model (what the AI saw).
+         */
+        AskSource: {
+            /** Cited */
+            cited: boolean;
+            /** Document Id */
+            document_id: string;
+            /** Label */
+            label: string;
+            /** Page End */
+            page_end: number;
+            /** Page Start */
+            page_start: number;
+            /** Parts */
+            parts: components["schemas"]["AskSourcePart"][];
+            /** Section Path */
+            section_path: string[];
+            /** Text */
+            text: string;
+            /** Title */
+            title: string;
+            /** Version Id */
+            version_id: string;
+        };
+        /**
+         * AskSourcePart
+         * @description The span ``source_start``..``source_end`` of a source's text that is one chunk's, and
+         *     where that span is on the pages, in the chunk's own coordinates.
+         */
+        AskSourcePart: {
+            /** Char End */
+            char_end: number;
+            /** Char Start */
+            char_start: number;
+            /** Chunk Id */
+            chunk_id: number;
+            /** Page End */
+            page_end: number;
+            /** Page Start */
+            page_start: number;
+            /** Source End */
+            source_end: number;
+            /** Source Start */
+            source_start: number;
+        };
+        /**
+         * AskWithheld
+         * @description A chunk the egress gate kept on this machine, and why.
+         */
+        AskWithheld: {
+            /** Chunk Id */
+            chunk_id: number;
+            reason: components["schemas"]["Withheld"];
+        };
         /** DocumentDetail */
         DocumentDetail: {
             /**
@@ -558,6 +847,20 @@ export interface components {
             /** Version Id */
             version_id: string;
         };
+        /** ErrorEvent */
+        ErrorEvent: {
+            data: components["schemas"]["AskError"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "error";
+        };
+        /**
+         * ErrorKind
+         * @enum {string}
+         */
+        ErrorKind: "authentication" | "rate_limited" | "unavailable" | "timeout" | "invalid_request" | "bad_response";
         /**
          * FileProperties
          * @description What the current version's bytes say about themselves (a DOCX's core properties, a PDF's
@@ -576,6 +879,11 @@ export interface components {
             /** Title */
             title: string | null;
         };
+        /**
+         * FindingCode
+         * @enum {string}
+         */
+        FindingCode: "invented_label" | "repeated_label" | "uncited_segment" | "missing_quote" | "quote_not_found" | "empty_segment" | "empty_answer" | "flag_with_claims" | "missing_note";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -686,6 +994,22 @@ export interface components {
             /** Name */
             name: string;
         };
+        /**
+         * ModelChoice
+         * @description A provider and one of its models: the Ask screen's picker, and the core of a route.
+         *
+         *     Strict: the provider is exactly one of :data:`PROVIDER_NAMES` and the model is text that is a
+         *     model id. Nothing is converted (no number becomes text, no case is folded).
+         */
+        ModelChoice: {
+            /** Model */
+            model: string;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "anthropic" | "openai" | "fake";
+        };
         /** NewLabel */
         NewLabel: {
             /**
@@ -732,11 +1056,58 @@ export interface components {
             /** Stages */
             stages: components["schemas"]["StageJobs"][];
         };
+        /** ProviderTaskTotals */
+        ProviderTaskTotals: {
+            /** Cached Tokens */
+            cached_tokens: number;
+            /** Calls */
+            calls: number;
+            /** Error Calls */
+            error_calls: number;
+            /** Est Cost Nanousd */
+            est_cost_nanousd: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Ok Calls */
+            ok_calls: number;
+            /** Output Tokens */
+            output_tokens: number;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "anthropic" | "openai" | "fake";
+            /**
+             * Task
+             * @enum {string}
+             */
+            task: "answer" | "answer_deep" | "classify" | "query_rewrite";
+            /** Unknown Cost Calls */
+            unknown_cost_calls: number;
+        };
         /**
          * Reason
          * @enum {string}
          */
         Reason: "not_a_file" | "unreadable" | "empty" | "too_large" | "unsupported_extension" | "content_mismatch" | "legacy_or_encrypted_office" | "unreadable_archive" | "encrypted_archive" | "unsafe_archive";
+        /** ResultEvent */
+        ResultEvent: {
+            data: components["schemas"]["AskAnswer"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "result";
+        };
+        /** RetrievingEvent */
+        RetrievingEvent: {
+            data: components["schemas"]["AskRetrieving"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "retrieving";
+        };
         /** SearchHit */
         SearchHit: {
             /** Char End */
@@ -812,6 +1183,11 @@ export interface components {
             text: string;
         };
         /**
+         * SegmentStatus
+         * @enum {string}
+         */
+        SegmentStatus: "supported" | "unverified" | "unsupported" | "uncited";
+        /**
          * SortKey
          * @enum {string}
          */
@@ -881,6 +1257,31 @@ export interface components {
             /** Value */
             value: string;
         };
+        /**
+         * Totals
+         * @description What a set of calls adds up to; every figure is an exact integer. ``est_cost_nanousd`` sums
+         *     the known estimates only (US dollars x 10^9): ``unknown_cost_calls`` counts the ``ok`` calls
+         *     left out of it because their model has no price, so the cost is complete only when that is 0.
+         *     An ``error`` call has no tokens and no estimate, because the provider reported none.
+         */
+        Totals: {
+            /** Cached Tokens */
+            cached_tokens: number;
+            /** Calls */
+            calls: number;
+            /** Error Calls */
+            error_calls: number;
+            /** Est Cost Nanousd */
+            est_cost_nanousd: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Ok Calls */
+            ok_calls: number;
+            /** Output Tokens */
+            output_tokens: number;
+            /** Unknown Cost Calls */
+            unknown_cost_calls: number;
+        };
         /** UploadResult */
         UploadResult: {
             /** Batch Id */
@@ -889,6 +1290,75 @@ export interface components {
             document_id?: string | null;
             outcome: components["schemas"]["Outcome"];
             reason?: components["schemas"]["Reason"] | null;
+        };
+        /**
+         * UsageCall
+         * @description One ledger row, exactly its columns. Token counts are null for an ``error`` call, and the
+         *     cost is null when it is unknown (an error, or a model with no price), never 0.
+         */
+        UsageCall: {
+            /** Cached Tokens */
+            cached_tokens: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Doc Count */
+            doc_count: number;
+            /** Error Kind */
+            error_kind: ("authentication" | "rate_limited" | "unavailable" | "timeout" | "invalid_request" | "bad_response") | null;
+            /** Est Cost Nanousd */
+            est_cost_nanousd: number | null;
+            /** Id */
+            id: number;
+            /** Input Tokens */
+            input_tokens: number | null;
+            /** Latency Ms */
+            latency_ms: number;
+            /** Model */
+            model: string;
+            /** Output Tokens */
+            output_tokens: number | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "anthropic" | "openai" | "fake";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "error";
+            /**
+             * Task
+             * @enum {string}
+             */
+            task: "answer" | "answer_deep" | "classify" | "query_rewrite";
+        };
+        /** UsageCalls */
+        UsageCalls: {
+            /** Items */
+            items: components["schemas"]["UsageCall"][];
+            /** Limit */
+            limit: number;
+            /** Next Before */
+            next_before: number | null;
+        };
+        /** UsageSummary */
+        UsageSummary: {
+            /** Ends At */
+            ends_at: string | null;
+            /** Groups */
+            groups: components["schemas"]["ProviderTaskTotals"][];
+            /** Month */
+            month: string;
+            /**
+             * Starts At
+             * Format: date-time
+             */
+            starts_at: string;
+            total: components["schemas"]["Totals"];
         };
         /**
          * ValidationError
@@ -905,6 +1375,12 @@ export interface components {
              */
             type: "missing" | "invalid";
         };
+        /**
+         * Withheld
+         * @description Why a chunk was not sent (the first that applies, in this order).
+         * @enum {string}
+         */
+        Withheld: "database_error" | "unknown_chunk" | "missing_document" | "trashed" | "document_local_only" | "label_local_only";
     };
     responses: never;
     parameters: never;
@@ -914,6 +1390,108 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    read_usage_api_ai_usage_get: {
+        parameters: {
+            query?: {
+                /** @description Rows per page, 1 to 100; left out, 50 */
+                limit?: number;
+                /** @description Only rows with an id below this one: the next_before of the last page */
+                before?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageCalls"];
+                };
+            };
+            /** @description limit, before or a query parameter is not one the route takes */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    read_usage_summary_api_ai_usage_summary_get: {
+        parameters: {
+            query?: {
+                /** @description A UTC month, YYYY-MM; left out, the current one */
+                month?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageSummary"];
+                };
+            };
+            /** @description The month or a query parameter is not one the route takes */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ask_the_vault_api_ask_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AskRequest"];
+            };
+        };
+        responses: {
+            /** @description Server-Sent Events: `retrieving` and `answering` at most once each, as those steps are reached, then one `result` or one `error`. Each event is `event: <event>` and one `data:` line holding `data` as JSON. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["AskEvent"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description No vault is open */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     read_documents_api_documents_get: {
         parameters: {
             query?: {

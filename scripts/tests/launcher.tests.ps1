@@ -830,6 +830,22 @@ try {
     $null = Invoke-Export (Join-Path $exportDir 'with-trash') -IncludeTrash -Python $exportStandIn 6>&1
     Assert-That '-IncludeTrash reaches the backend as --include-trash' `
         ($script:exportArguments -ceq '-m vault.export --include-trash')
+    $null = Invoke-Export (Join-Path $exportDir 'by-collection') -Layout 'Collection' -Python $exportStandIn 6>&1
+    Assert-That '-Layout reaches the backend as --layout in lower case' `
+        ($script:exportArguments -ceq '-m vault.export --layout collection')
+    $null = Invoke-Export (Join-Path $exportDir 'by-folder') -IncludeTrash -Layout 'folder' -Python $exportStandIn 6>&1
+    Assert-That '-Layout folder and -IncludeTrash reach the backend together' `
+        ($script:exportArguments -ceq '-m vault.export --include-trash --layout folder')
+    foreach ($badLayout in @('', ' collection', 'collection ', 'collections', 'folder|collection')) {
+        $script:exportArguments = $null
+        $message = Get-ThrownMessage { Invoke-Export (Join-Path $exportDir 'bad-layout') -Layout $badLayout -Python $exportStandIn 6>&1 }
+        Assert-That "an export layout other than folder or collection is refused ($($badLayout.Length) characters)" `
+            (($null -ne $message) -and ($message -match 'folder or collection'))
+        Assert-That 'and the backend is not run for it' ($null -eq $script:exportArguments)
+    }
+    $message = Get-ThrownMessage { Invoke-Export (Join-Path $exportDir 'bad-layout') -Layout ('Patient-Diagnosis-' + [char]0x00E9) -Python $exportStandIn 6>&1 }
+    Assert-That 'a refused export layout is not repeated' `
+        (($null -ne $message) -and ($message -match 'folder or collection') -and (-not $message.Contains('Patient')))
     $script:exportCode = 1
     $message = Get-ThrownMessage { Invoke-Export (Join-Path $exportDir 'VaultExport') -Python $exportStandIn 6>&1 }
     Assert-That 'an export that fails stops with its exit code' (($null -ne $message) -and ($message -match 'exit code 1'))
@@ -944,6 +960,13 @@ $null = & $shell -NoProfile -File $launcher 'export' 2>&1
 $exportExit = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 Assert-That 'export without -To is refused' ($exportExit -eq 1)
+$ErrorActionPreference = 'Continue'
+$layoutText = @(& $shell -NoProfile -File $launcher 'export' -To 'D:\VaultExport' -Layout ('Clinic-' + [char]0x00E9) 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+$layoutExit = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+Assert-That 'export with an unknown -Layout is refused' ($layoutExit -eq 1)
+Assert-That 'and the message is fixed text that does not repeat the value' `
+    (($layoutText -match 'folder or collection') -and (-not $layoutText.Contains('Clinic')))
 $ErrorActionPreference = 'Continue'
 $null = & $shell -NoProfile -File $launcher 'restore' -To 'D:\AIVault' 2>&1
 $restoreExit = $LASTEXITCODE

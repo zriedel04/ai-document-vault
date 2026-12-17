@@ -1,6 +1,7 @@
 """The retrieval evaluation (plan, "Measure retrieval, don't eyeball it", and section 20): import an
 eval corpus into a throwaway vault, run the product's own pipeline on it, ask every question of the
-eval file through keyword search, and score the rankings.
+eval file through keyword search, as the Search page or as Ask the Vault searches, and score the
+rankings.
 
 What runs is the product's code, not a model of it:
 
@@ -13,9 +14,15 @@ What runs is the product's code, not a model of it:
   and its answer is checked and stored as the stage stores it; then the chunk stage runs
   (``chunk_document``). The two run one after the other here instead of through the worker pool,
   so a run does not wait on the queue's polling;
-- each question's text is the query of :func:`vault.retrieval.keyword.search`, the function behind
-  ``POST /api/search``, with a page of ``K`` results. Search returns one result per document (its
-  best chunk), as the Search page shows, so the ranking is those chunks in that order.
+- in ``keyword`` mode (the default), each question's text is the query of
+  :func:`vault.retrieval.keyword.search`, the function behind ``POST /api/search``, with a page of
+  ``K`` results. Search requires every term, and returns one result per document (its best
+  chunk), as the Search page shows, so the ranking is those chunks in that order;
+- in ``ask`` mode, each question goes through Ask the Vault's own ranking
+  (:mod:`vault.retrieval.answer_ranking`, with the default ``[retrieval]`` settings): chunks that
+  hold *any* term of the question, best first, fused and capped per document as Ask does, so a
+  document can hold several places. The ranking is the first ``K`` of that list. Ask then adds
+  neighbouring chunks and packs as many sources as its budget holds; that part is not measured.
 
 The scores are the spike scripts' own (``vault_spikes.retrieval``): Recall@10 and MRR by passage,
 Hit@1 by document for the questions the eval file marks ``find_document``, with exact duplicates
@@ -28,10 +35,10 @@ A question is scored only if ``can_be_scored`` says the indexed documents can an
 whose evidence is in a type that has no extractor yet (images), in a document with no text to index
 (a scanned PDF, whose pages are stored empty until the OCR stage of Phase 3 reads them), or in a
 type the importer refuses (CSV) is counted apart, never scored as a miss. A query that search
-refuses (too long, too many terms) is scored as a miss, since search finds nothing for it, and
-counted. An extraction that fails as a document can make it fail (``DOCUMENT_FAILURES``, an answer
-the stage refuses) is counted; a sandbox that cannot run at all stops the run, since it is a
-failure of the setup and not a result about the corpus.
+refuses (too long, too many terms; Ask's limits in ``ask`` mode) is scored as a miss, since
+search finds nothing for it, and counted. An extraction that fails as a document can make it
+fail (``DOCUMENT_FAILURES``, an answer the stage refuses) is counted; a sandbox that cannot run
+at all stops the run, since it is a failure of the setup and not a result about the corpus.
 
 Everything in the result is a count, a score or a word of this package's own vocabulary (a
 refusal reason, a stored type), never a question, an id, a path or document text, so the result
@@ -66,7 +73,7 @@ from vault_spikes.retrieval import (
     sources_missing_from,
 )
 
-from vault.core.config import ProcessingSettings
+from vault.core.config import ProcessingSettings, RetrievalSettings
 from vault.db import ids
 from vault.db.engine import create_vault_engine
 from vault.db.migrate import upgrade_to_latest
@@ -79,11 +86,16 @@ from vault.ingest.importer import Importer, ImportRequest, Outcome
 from vault.ingest.setup_failures import DOCUMENT_FAILURES, SETUP_FAILURES
 from vault.jobs import sandbox
 from vault.jobs.sandbox import SandboxLimits
+from vault.retrieval.answer_ranking import question_match, rank_for_answer
 from vault.retrieval.keyword import QueryError, SearchQuery, search
 from vault.storage.blobs import BlobStore
 from vault.storage.layout import ensure_vault
 
-SEARCH: Final = "keyword"
+# The ways a question can be searched: the Search page's (every term, one result per document)
+# and Ask the Vault's (any term, a few chunks per document).
+KEYWORD: Final = "keyword"
+ASK: Final = "ask"
+MODES: Final = (KEYWORD, ASK)
 # The stored types (``vault.ingest.validate.MIME_TYPES``) that the extraction stage reads.
 EXTRACTED: Final = extract_stage.EXTENSIONS
 
@@ -179,9 +191,19 @@ class Evaluation:
         }
 
 
-def evaluate(corpus: Path, questions_file: Path, *, runner: Runner = sandbox.run) -> Evaluation:
+def evaluate(
+    corpus: Path,
+    questions_file: Path,
+    *,
+    mode: str = KEYWORD,
+    runner: Runner = sandbox.run,
+) -> Evaluation:
     """Run the whole evaluation in a vault made for it in a temporary folder, removed after,
-    whether the run succeeds or not. ``runner`` is the sandbox's ``run`` (tests replace it)."""
+    whether the run succeeds or not. ``mode`` is one of :data:`MODES`; ``runner`` is the
+    sandbox's ``run`` (tests replace it)."""
+    if mode not in MODES:
+        msg = "the search mode must be keyword or ask"
+        raise EvalError(msg)
     documents = load_manifest(corpus / "manifest.json")
     questions = load_questions(questions_file)
     check_sources_listed(questions, documents)
@@ -192,7 +214,7 @@ def evaluate(corpus: Path, questions_file: Path, *, runner: Runner = sandbox.run
         upgrade_to_latest(paths.db)
         engine = create_vault_engine(paths.db)
         try:
-            return _run(engine, BlobStore(paths.blobs), documents, files, questions, runner)
+            return _run(engine, BlobStore(paths.blobs), documents, files, questions, mode, runner)
         finally:
             engine.dispose()  # Windows removes no file that SQLite still holds open
     finally:
@@ -214,6 +236,7 @@ def _run(
     listed: Sequence[Document],
     files: Sequence[Path],
     questions: Sequence[Question],
+    mode: str,
     runner: Runner,
 ) -> Evaluation:
     importer = Importer(engine, store)
@@ -288,11 +311,12 @@ def _run(
         if not can_be_scored(q, readable)
         and not any(p.path in readable for p in accepted_passages(q))
     )
+    rank = _ranking if mode == KEYWORD else _ask_ranking
     ranked: dict[str, list[Chunk]] = {}
     queries_refused = 0
     for question in scorable:
         try:
-            ranked[question.id] = _ranking(engine, question.text, first_path)
+            ranked[question.id] = rank(engine, question.text, first_path)
         except QueryError:
             ranked[question.id] = []
             queries_refused += 1
@@ -306,7 +330,7 @@ def _run(
             computed.hit_at_1_questions,
         )
     return Evaluation(
-        search=SEARCH,
+        search=mode,
         chunker=structural_v1.CHUNKER_VERSION,
         text_fallback_encoding=text_extractor.FALLBACK_ENCODING,
         k=K,
@@ -390,3 +414,25 @@ def _ranking(engine: Engine, query: str, first_path: Mapping[str, str]) -> list[
         ).all()
     texts: dict[int, str] = {row.id: row.text for row in rows}
     return [Chunk(first_path[hit.document_id], hit.page, texts[hit.chunk_id]) for hit in page.items]
+
+
+def _ask_ranking(engine: Engine, question: str, first_path: Mapping[str, str]) -> list[Chunk]:
+    """The first ``K`` chunks of Ask the Vault's ranking for ``question``, best first."""
+    match = question_match(question)
+    if match is None:  # no letter or digit: Ask finds nothing for it
+        return []
+    with engine.connect() as connection:
+        _keyword, capped = rank_for_answer(connection, match, RetrievalSettings())
+        top = capped[:K]
+        if not top:
+            return []
+        rows = connection.execute(
+            select(chunks.c.id, chunks.c.page_start, chunks.c.text).where(
+                chunks.c.id.in_([hit.chunk_id for hit in top])
+            )
+        ).all()
+    stored = {row.id: (row.page_start, row.text) for row in rows}
+    return [
+        Chunk(first_path[hit.document_id], stored[hit.chunk_id][0], stored[hit.chunk_id][1])
+        for hit in top
+    ]
