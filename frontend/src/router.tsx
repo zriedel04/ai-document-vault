@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-router";
 
 import { NAV_ITEMS } from "./nav";
+import { Ask } from "./pages/Ask";
 import { Dashboard } from "./pages/Dashboard";
 import { DocumentDetailRoute, DocumentsRoute } from "./pages/document-routes";
 import { parseDocumentSearch, parseDocumentsSearch } from "./pages/documents-search";
@@ -47,12 +48,18 @@ export function createAppRouter(history?: RouterHistory) {
     path: "/search",
     component: Search,
   });
+  // No search parameters: the question is component state only and never part of the address.
+  const ask = createRoute({
+    getParentRoute: () => root,
+    path: "/ask",
+    component: Ask,
+  });
   const usage = createRoute({
     getParentRoute: () => root,
     path: "/usage",
     component: Usage,
   });
-  const built = new Set(["/", "/documents", "/import", "/search", "/usage"]);
+  const built = new Set(["/", "/documents", "/import", "/search", "/ask", "/usage"]);
   const sections = NAV_ITEMS.filter((item) => !built.has(item.path)).map((item) =>
     createRoute({
       getParentRoute: () => root,
@@ -67,6 +74,7 @@ export function createAppRouter(history?: RouterHistory) {
       documentDetail,
       upload,
       search,
+      ask,
       usage,
       ...sections,
     ]),
