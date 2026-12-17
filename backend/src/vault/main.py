@@ -12,6 +12,7 @@ import anyio
 from fastapi import FastAPI
 
 from vault.api import (
+    ask,
     documents,
     errors,
     health,
@@ -172,6 +173,7 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
     )
     # Before any route: a refused request is answered in fixed text, never with its own values.
     errors.install(app)
+    ask.install(app)
     app.state.settings = settings
     app.state.token = token
     app.state.engine = engine
@@ -180,12 +182,15 @@ def create_app(settings: Settings | None = None, *, serve_frontend: bool = True)
     app.state.importer = importer
     app.state.workers = workers
     app.state.upload_slots = anyio.Semaphore(imports.UPLOAD_SLOTS)
+    # One question at a time (``vault.api.ask``).
+    app.state.ask_slots = anyio.Semaphore(ask.ASK_SLOTS)
     # Set by ``python -m vault`` to ask uvicorn to stop (``POST /api/shutdown``); None otherwise.
     app.state.request_shutdown = None
     app.add_middleware(LocalSecurityMiddleware, token=token)
     # Added last, so it is outermost and its headers are on the refusals above as well.
     app.add_middleware(SecurityHeadersMiddleware)
     app.include_router(health.router, prefix="/api")
+    app.include_router(ask.router, prefix="/api")
     app.include_router(session.router, prefix="/api")
     app.include_router(documents.router, prefix="/api")
     app.include_router(imports.router, prefix="/api")

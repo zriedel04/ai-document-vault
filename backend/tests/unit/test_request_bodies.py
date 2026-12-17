@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 from starlette.routing import Route
 
+from vault.api.ask import AskRequest
 from vault.api.labels import LabelChange, NewLabel
 from vault.api.models import RequestBody
 from vault.api.search import SearchRequest
@@ -34,6 +35,12 @@ SAMPLES: dict[type[BaseModel], dict[str, Any]] = {
     },
     NewLabel: {"kind": "collection", "name": "Receipts", "parent_id": None},
     LabelChange: {"name": "Receipts 2026", "parent_id": None},
+    # The offline provider, so the sample asks no cloud model (the vault is empty: no call).
+    AskRequest: {
+        "question": "When is the budget due?",
+        "deep": False,
+        "override": {"provider": "fake", "model": "fake-answer"},
+    },
 }
 
 
