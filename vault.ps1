@@ -16,8 +16,9 @@
                           blob store. Prints counts and content hashes, never file names. Exits
                           with 1 if it finds a problem. It can run while the server runs.
     .\vault.ps1 backup -To <folder>
-                          Snapshot the database and copy the original files that are not yet
-                          in the backup folder. Safe while the app runs.
+                          Snapshot the database, copy the original files that are not yet
+                          in the backup folder and remove old snapshots (the newest of each
+                          of the last 14 days and 12 months are kept). Safe while the app runs.
     .\vault.ps1 restore -From <snapshot> -To <folder>
                           Restore a snapshot (<backup folder>\snapshots\<time>, or the backup
                           folder for its latest one) into a new, empty vault folder: the

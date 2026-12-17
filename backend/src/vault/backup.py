@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import NoReturn
 
 from vault.core.config import load_settings, resolve_config_file
-from vault.storage.backup import BackupError, BackupResult, run_backup
+from vault.storage.backup import (
+    KEEP_DAILY,
+    KEEP_MONTHLY,
+    BackupError,
+    BackupResult,
+    run_backup,
+)
 from vault.storage.layout import VaultPathError, validate_vault_root
 
 TARGET_ENV_VAR = "VAULT_BACKUP_TO"
@@ -85,6 +91,24 @@ def report(result: BackupResult) -> list[str]:
         lines.append(
             f"Earlier snapshots that did not finish (a folder without vault.db): "
             f"{result.incomplete}; they can be deleted"
+        )
+    if result.removed:
+        lines.append(
+            f"Older snapshots removed: {result.removed} (the newest of each of the last "
+            f"{KEEP_DAILY} days and {KEEP_MONTHLY} months with one are kept)"
+        )
+    if result.not_removed:
+        lines.append(
+            f"Older snapshots that could not be removed: {result.not_removed} (another program "
+            "may have a file in them open, or they hold something a backup did not write); the "
+            "next backup tries again"
+        )
+    if not result.pruned:
+        lines.append("No older snapshot was removed, because some files were not copied.")
+    if result.foreign:
+        lines.append(
+            f"Entries in the snapshots folder that are not snapshots: {result.foreign} (another "
+            "name, a link or a file); left alone"
         )
     if result.token_missing:
         lines.append(
