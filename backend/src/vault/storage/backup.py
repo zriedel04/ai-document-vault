@@ -3,7 +3,7 @@
 A backup target holds one shared blob store and one dated folder per snapshot::
 
     <target>/
-      backup.lock                      held while a backup runs; never deleted
+      backup.lock                      held while a backup or a restore runs; never deleted
       blobs/sha256/aa/bb/<hash>.<ext>  every original file, copied once, read-only
       snapshots/2026-10-17T143005Z/
         vault.db                       consistent copy of the database, read-only
@@ -29,23 +29,30 @@ fails removes what it wrote into its own snapshot folder. A run that was killed 
 temporary file, which the next run removes, a blob that is not yet read-only, which the next run
 seals, and a snapshot folder without ``vault.db``, which the next run counts and leaves for the
 owner. Two runs on one target take turns through an operating-system lock on ``backup.lock``, which
-is released when a process ends however it ends.
+is released when a process ends however it ends. A restore from the target holds the same lock from
+choosing its snapshot until it has read the last of it (:mod:`vault.storage.restore`), so retention
+never removes a snapshot a restore is reading: whichever comes second is refused, not made to wait.
 
 Retention (section 17: "the last 14 daily and 12 monthly database snapshots"). After a run that
 published its snapshot and copied every blob it lists (no problem counted), the complete snapshots
-are thinned out under the same lock: the newest snapshot of each of the 14 most recent UTC days
-that have one and the newest of each of the 12 most recent UTC months that have one are kept, and
-so is the snapshot just written; every other complete snapshot is removed. A run that failed, or
-that counted a problem, removes nothing. Only a real folder whose name is exactly a time this
-module writes (``STAMP_FORMAT``, a real date and time) and that holds a ``vault.db`` is ever
-removed, and only if it holds nothing but the files a snapshot publishes, each a real file with
-no other name; anything else in ``snapshots/`` (another name, a link or junction, an incomplete
+are thinned out under the same lock: the newest snapshot of each of the 14 most recent UTC days that
+have one and the newest of each of the 12 most recent UTC months that have one are kept, and so is
+the snapshot just written; every other complete snapshot is removed. A run that failed, or that
+counted a problem, removes nothing. Only a real folder whose name is exactly a time this module
+writes (:func:`snapshot_time`: ``STAMP_FORMAT``, a real date and time) and that holds a ``vault.db``
+is ever removed, and only if it holds nothing but the files a snapshot publishes, each a real file
+with no other name; anything else in ``snapshots/`` (another name, a link or junction, an incomplete
 snapshot) is left alone and counted. A snapshot is removed by first renaming its folder to
-``<time>.removing``, which is one atomic step that either happens or not and which no restore,
-seal or count takes for a snapshot, and only then deleting its files and the folder: a run killed
-or failing in between leaves a ``.removing`` folder, never a half-deleted snapshot under a
-snapshot's name, and the next run finishes it. Blobs are never removed: they are shared by every
-snapshot, and deciding that no kept snapshot needs one would mean reading each kept database.
+``<time>.removing``, which is one atomic step that either happens or not and which no restore, seal
+or count takes for a snapshot, and only then deleting its files and the folder: a run killed or
+failing in between leaves a ``.removing`` folder, never a half-deleted snapshot under a snapshot's
+name, and the next run finishes it. A ``.removing`` folder is finished only if the part before
+``.removing`` is itself a name this module writes (:func:`removal_time`); any other name ending in
+``.removing`` is the owner's, counted with the other entries that are not snapshots and left alone.
+Every step that acts on an entry of ``snapshots/`` by its name (the seal, the count of incomplete
+snapshots, retention, finishing removals, the restore's choice) asks these two functions, so no step
+accepts a name another refuses. Blobs are never removed: they are shared by every snapshot, and
+deciding that no kept snapshot needs one would mean reading each kept database.
 
 A symbolic link, a Windows junction or any other reparse point in the target path, or where a
 folder of the backup belongs, is refused, as the blob store refuses one in the vault. Like the
@@ -105,7 +112,6 @@ SQLITE_TIMEOUT_SECONDS: Final = 30.0
 KEEP_DAILY: Final = 14  # section 17: the newest snapshot of each of the last 14 days with one
 KEEP_MONTHLY: Final = 12  # and of each of the last 12 months with one
 REMOVING: Final = ".removing"  # a snapshot folder being removed: never a snapshot again
-REMOVING_NAME: Final = re.compile(STAMP.pattern + re.escape(REMOVING))  # always ``fullmatch``
 
 
 def _sealed(mode: int) -> int:
@@ -248,20 +254,47 @@ def _lock(fd: int, *, take: bool) -> None:
         fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if take else fcntl.LOCK_UN)
 
 
+BACKUP_BUSY: Final = (
+    "another backup to this target, or a restore from it, is still running; wait for it and "
+    "try again"
+)
+
+
+def _open_lock(path: Path, *, existed: bool) -> int:
+    """The lock file opened for the lock, made if it is missing. A backup folder the owner can
+    only read (a read-only share or medium, from which a restore is still fair) is opened
+    read-only, which is enough for the lock on both systems; such a folder without a lock file
+    cannot hold one and is refused, since no lock would mean no turn-taking."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
+    except PermissionError:
+        if not existed:
+            msg = (
+                "the backup folder's lock file could not be made (a folder that cannot be "
+                "written to); copy the backup folder somewhere writable and try again"
+            )
+            raise BackupError(msg) from None
+    return os.open(path, os.O_RDONLY | nofollow)
+
+
 @contextmanager
-def _target_lock(target: Path) -> Iterator[None]:
+def target_lock(target: Path, *, busy: str = BACKUP_BUSY) -> Iterator[None]:
+    """Hold the backup target's lock (``backup.lock``) for the block, or ``BackupError`` with the
+    fixed text ``busy`` at once if another process (or another handle in this one) holds it: a
+    backup and a restore take turns by refusing, never by waiting. The backup holds it for its
+    whole run, the restore from listing the snapshots until past its last read of one."""
     path = target / LOCK_FILE
     status = _lstat(path)
     if status is not None and not _is_real_file(status):
         msg = "something that is not a file (or a link) is where the backup's lock file belongs"
         raise BackupError(msg)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = _open_lock(path, existed=status is not None)
     try:
         try:
             _lock(fd, take=True)
         except OSError:
-            msg = "another backup to this target is still running; wait for it and try again"
-            raise BackupError(msg) from None
+            raise BackupError(busy) from None
         try:
             yield
         finally:
@@ -411,8 +444,8 @@ def _seal_snapshots(snapshots: Path) -> int:
     mode would change the other file), is refused and nothing is changed through it."""
     repaired = 0
     for entry in sorted(snapshots.iterdir()):
-        if not (STAMP.fullmatch(entry.name) and _is_real_dir(_lstat(entry))):
-            continue
+        if snapshot_time(entry.name) is None or not _is_real_dir(_lstat(entry)):
+            continue  # not a snapshot this module wrote: the owner's, never changed
         for name, mode in SNAPSHOT_FILES.items():
             final = entry / name
             status = _lstat(final)
@@ -453,7 +486,7 @@ def _count_incomplete(snapshots: Path, mine: Path) -> int:
         1
         for entry in snapshots.iterdir()
         if entry != mine
-        and STAMP.fullmatch(entry.name)
+        and snapshot_time(entry.name) is not None
         and _is_real_dir(_lstat(entry))
         and not _is_real_file(_lstat(entry / DATABASE))
     )
@@ -497,6 +530,16 @@ def snapshot_time(name: str) -> datetime | None:
     except ValueError:
         return None
     return moment if moment.strftime(STAMP_FORMAT) == name else None
+
+
+def removal_time(name: str) -> datetime | None:
+    """The time of the snapshot a ``<time>.removing`` folder was, or None unless the name is
+    exactly one :func:`_remove_snapshot` gives: a snapshot's name (:func:`snapshot_time`, strict)
+    followed by ``.removing``. ``2026-02-30T000000Z.removing`` is no such name and is never
+    deleted."""
+    if not name.endswith(REMOVING):
+        return None
+    return snapshot_time(name[: -len(REMOVING)])
 
 
 def kept_snapshots(
@@ -600,7 +643,7 @@ def _finish_removals(snapshots: Path) -> tuple[int, int]:
     left). Run under the target lock before anything is written."""
     finished = left = 0
     for entry in sorted(snapshots.iterdir()):
-        if REMOVING_NAME.fullmatch(entry.name) and _is_real_dir(_lstat(entry)):
+        if removal_time(entry.name) is not None and _is_real_dir(_lstat(entry)):
             if _clear(entry):
                 finished += 1
             else:
@@ -616,7 +659,7 @@ def _prune(snapshots: Path, mine: Path, *, remove: bool) -> _Pruned:
     complete: dict[str, Path] = {}
     for entry in sorted(snapshots.iterdir()):
         status = _lstat(entry)
-        if REMOVING_NAME.fullmatch(entry.name) and _is_real_dir(status):
+        if removal_time(entry.name) is not None and _is_real_dir(status):
             continue  # counted by _finish_removals
         if snapshot_time(entry.name) is None or not _is_real_dir(status):
             pruned.foreign += 1  # another name, or a link, a junction or a file under a time
@@ -652,7 +695,7 @@ def _remove_snapshot(folder: Path) -> bool:
     try:
         folder.rename(doomed)
     except OSError:
-        return False  # Windows: a file in it is open (a restore reading it); the snapshot is whole
+        return False  # Windows: another program holds a file in it open; the snapshot is whole
     moved = _lstat(doomed)
     if not _is_real_dir(moved):
         return False  # pragma: no cover - replaced between the rename and this look
@@ -750,7 +793,7 @@ def run_backup(
     paths = VaultPaths(vault_root)
     created_target = _ensure_folder(target, parents=True)
     private = secure(target, created_target)
-    with _target_lock(target):
+    with target_lock(target):
         _ensure_folder(target / BLOBS)
         snapshots = target / SNAPSHOTS
         _ensure_folder(snapshots)

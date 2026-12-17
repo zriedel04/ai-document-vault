@@ -682,7 +682,7 @@ class TestAnInterruptedBackup:
 
     def test_two_backups_to_one_target_take_turns(self, vault: Path, target: Path) -> None:
         backup(vault, target)
-        with backup_module._target_lock(target), pytest.raises(BackupError, match="still running"):
+        with backup_module.target_lock(target), pytest.raises(BackupError, match="still running"):
             backup(vault, target, now=clock(START + timedelta(days=1)))
 
 
@@ -1674,3 +1674,111 @@ class TestRetention:
             assert not backup_module._clear(folder)
         assert (folder / "vault.db").is_file()
         assert not backup_module._clear(target / "snapshots" / "2025-01-02T000000Z.removing")
+
+
+# Names that look like a snapshot's or a removal's but that the backup never writes. A name with a
+# line break cannot exist on Windows, so those run elsewhere only.
+NOT_WRITTEN = [
+    "2026-02-30T000000Z",  # no such day
+    "2026-10-17T246000Z",  # no such hour
+    "2026-13-01T000000Z",  # no such month
+    pytest.param(
+        "2025-01-01T000000Z\n",
+        marks=pytest.mark.skipif(os.name == "nt", reason="Windows names have no line break"),
+    ),
+]
+
+
+class TestOnlyNamesTheBackupWritesAreActedOn:
+    """Every step that acts on an entry of ``snapshots/`` by its name uses the strict parser
+    (``snapshot_time``, ``removal_time``), not the shape of the name: a folder the backup never
+    created is the owner's, counted and never changed or deleted."""
+
+    @pytest.mark.parametrize("name", NOT_WRITTEN)
+    def test_a_removal_the_backup_never_started_is_left_alone(
+        self, vault: Path, target: Path, name: str
+    ) -> None:
+        folder = fake_snapshot(target, name + ".removing")
+        files = files_below(folder)
+        result = backup(vault, target)
+        assert files_below(folder) == files
+        assert mode_of(folder / "vault.db") == 0o444
+        assert (result.cleaned, result.not_removed, result.foreign) == (0, 0, 1)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "2025-01-01T000000Z.removing\n",
+            "2025-01-01T000000Z.removing.removing",
+            "2025-01-01T000000Z.Removing",
+            "2025-01-01T000000Z .removing",
+        ],
+    )
+    def test_other_spellings_of_a_removal_are_left_alone(
+        self, vault: Path, target: Path, name: str
+    ) -> None:
+        if "\n" in name and os.name == "nt":  # pragma: no cover - Windows only
+            pytest.skip("Windows names have no line break")
+        folder = fake_snapshot(target, name)
+        result = backup(vault, target)
+        assert (folder / "vault.db").is_file()
+        assert (result.cleaned, result.foreign) == (0, 1)
+
+    def test_a_failing_run_never_deletes_a_folder_it_did_not_start_removing(
+        self, vault: Path, target: Path
+    ) -> None:
+        folder = fake_snapshot(target, "2026-02-30T000000Z.removing")
+        with (
+            mock.patch.object(backup_module, "_snapshot", side_effect=BackupError("synthetic")),
+            pytest.raises(BackupError),
+        ):
+            backup(vault, target)
+        assert (folder / "vault.db").is_file()
+
+    def test_a_removal_the_backup_started_is_still_finished(
+        self, vault: Path, target: Path
+    ) -> None:
+        folder = fake_snapshot(target, "2025-01-01T000000Z.removing")
+        result = backup(vault, target)
+        assert not folder.exists()
+        assert (result.cleaned, result.foreign) == (1, 0)
+
+    @pytest.mark.parametrize("name", NOT_WRITTEN)
+    def test_a_folder_named_like_a_snapshot_is_never_sealed(
+        self, vault: Path, target: Path, name: str
+    ) -> None:
+        folder = fake_snapshot(target, name)
+        (folder / "config.toml").chmod(0o644)
+        result = backup(vault, target)
+        assert mode_of(folder / "config.toml") == 0o644
+        assert (result.cleaned, result.foreign) == (0, 1)
+
+    def test_a_hard_link_in_a_folder_named_like_a_snapshot_does_not_stop_the_run(
+        self, vault: Path, target: Path, tmp_path: Path
+    ) -> None:
+        folder = fake_snapshot(target, "2026-02-30T000000Z")
+        os.link(folder / "vault.db", tmp_path / "outside-copy")
+        result = backup(vault, target)
+        assert result.problems == 0
+        assert os.lstat(tmp_path / "outside-copy").st_nlink == 2
+
+    @pytest.mark.parametrize("name", NOT_WRITTEN)
+    def test_a_folder_named_like_a_snapshot_is_not_counted_twice(
+        self, vault: Path, target: Path, name: str
+    ) -> None:
+        fake_snapshot(target, name, complete=False)
+        result = backup(vault, target)
+        assert (result.incomplete, result.foreign) == (0, 1)
+
+    def test_a_removal_name_gives_its_snapshots_time(self) -> None:
+        assert backup_module.removal_time("2026-10-17T143005Z.removing") == START
+        for name in [
+            "2026-10-17T143005Z",
+            "2026-02-30T000000Z.removing",
+            "2026-10-17T246000Z.removing",
+            "2026-10-17T143005Z.removing\n",
+            "2026-10-17T143005Z\n.removing",
+            "2026-10-17T143005Z .removing",
+            ".removing",
+        ]:
+            assert backup_module.removal_time(name) is None, repr(name)
