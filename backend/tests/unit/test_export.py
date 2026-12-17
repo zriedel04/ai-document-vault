@@ -947,7 +947,9 @@ class TestFileProperties:
         assert row["file_author"].removeprefix("'") == value
         assert list(row) == list(CSV_COLUMNS)
 
-    def test_a_value_that_is_not_text_is_null(self, vault: Vault, target: Path) -> None:
+    def test_a_value_that_is_not_text_makes_the_document_damaged(
+        self, vault: Vault, target: Path
+    ) -> None:
         document = vault.add("x.txt")
         give_file_properties(vault, document, FileProperties(title="T", author="A"))
         with sqlite3.connect(vault.root / "vault.db") as connection:
@@ -955,12 +957,13 @@ class TestFileProperties:
             # (A number is stored as text, the column's affinity, and is text when read back.)
             connection.execute("UPDATE document_fields SET value = x'414243' WHERE field = 'title'")
         connection.close()
-        assert export(vault, target).exported == 1
-        assert manifest(target)["documents"][0]["file_properties"] == {
-            **EMPTY_PROPERTIES,
-            "author": "A",
-        }
-        assert manifest(target)["documents"][0]["title"]["source"] == FILENAME
+        result = export(vault, target)
+        assert (result.exported, result.damaged) == (0, 1)
+        (exported,) = manifest(target)["documents"]
+        assert (exported["problem"], exported["files"]) == ("damaged", [])
+        # The damaged row is left out; the rest are listed, and the title falls back to the name.
+        assert exported["file_properties"] == {**EMPTY_PROPERTIES, "author": "A"}
+        assert exported["title"]["source"] == FILENAME
 
     def test_a_database_from_before_file_properties_still_exports(
         self, vault: Vault, target: Path
@@ -1462,3 +1465,153 @@ def test_the_launcher_offers_exactly_the_layouts_the_backend_writes() -> None:
     )
     assert found is not None
     assert tuple(re.findall(r"'([a-z]+)'", found.group(1))) == LAYOUTS
+
+
+# A value of the wrong kind, as a hand edit of vault.db can leave one: one statement per column the
+# export reads, each about the first document (:d, its version :v, its collection :c and the
+# collection above it :p). :marker is synthetic text stored as a BLOB (or a number where text
+# belongs), which must never reach the manifest, a file name or the console.
+MARKER = "Bytes-Marker-Not-Shown"
+WRONG_KIND = {
+    "label name": "UPDATE labels SET name = :marker WHERE id = :c",
+    "name of the label above": "UPDATE labels SET name = :marker WHERE id = :p",
+    "label kind": "UPDATE labels SET kind = :marker WHERE id = :c",
+    "label parent": "UPDATE labels SET parent_id = :marker WHERE id = :c",
+    "assignment source": "UPDATE document_labels SET source = :marker WHERE document_id = :d",
+    "assignment status": "UPDATE document_labels SET status = :marker WHERE document_id = :d",
+    "assignment label": "UPDATE document_labels SET label_id = :marker WHERE document_id = :d",
+    "title (file name)": "UPDATE import_sources SET original_filename = :marker "
+    "WHERE document_id = :d",
+    "original path": "UPDATE import_sources SET original_path = :marker WHERE document_id = :d",
+    "folders": "UPDATE import_sources SET folder_segments = :marker WHERE document_id = :d",
+    "import time": "UPDATE import_sources SET imported_at = :marker WHERE document_id = :d",
+    "file time as a number": "UPDATE import_sources SET original_mtime = 5 WHERE document_id = :d",
+    "import method": "UPDATE import_sources SET method = :marker WHERE document_id = :d",
+    "import batch": "UPDATE import_sources SET import_batch_id = :marker WHERE document_id = :d",
+    "import id": "UPDATE import_sources SET id = :marker WHERE document_id = :d",
+    "document id": "UPDATE documents SET id = :marker WHERE id = :d",
+    "version id": "UPDATE document_versions SET id = :marker WHERE id = :v",
+    "document state": "UPDATE documents SET state = :marker WHERE id = :d",
+    "document flag": "UPDATE documents SET local_only = :marker WHERE id = :d",
+    "document time": "UPDATE documents SET created_at = :marker WHERE id = :d",
+    "current version": "UPDATE documents SET current_version_id = :marker WHERE id = :d",
+    "version origin": "UPDATE document_versions SET origin = :marker WHERE id = :v",
+    "version number": "UPDATE document_versions SET version_no = 'one' WHERE id = :v",
+    "version time": "UPDATE document_versions SET created_at = :marker WHERE id = :v",
+    "media type": "UPDATE blobs SET mime = :marker WHERE sha256 = "
+    "(SELECT blob_sha256 FROM document_versions WHERE id = :v)",
+    "file property": "UPDATE document_fields SET value = :marker WHERE document_id = :d",
+    "file property name": "UPDATE document_fields SET field = :marker "
+    "WHERE document_id = :d AND field = 'title'",
+}
+
+
+class TestValuesOfTheWrongKind:
+    """A value the export reads that is not of its column's kind (a BLOB where text belongs, as a
+    hand edit of vault.db can store) makes the document it describes damaged in either layout: it
+    is listed with ``null`` there, counted and not written, and the value is never shown."""
+
+    def damage(self, vault: Vault, statement: str) -> str:
+        first = vault.add("first.txt", ["Kept"])
+        give_file_properties(vault, first, FileProperties(title="T", author="A"))
+        parent = collection(vault, "Above")
+        collect(vault, first, collection(vault, "Inside", parent))
+        second = vault.add("second.txt", ["Kept"])
+        collect(vault, second, collection(vault, "Other"))
+        with sqlite3.connect(vault.root / "vault.db") as connection:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+            version = connection.execute(
+                "SELECT current_version_id FROM documents WHERE id = ?", (first,)
+            ).fetchone()[0]
+            inside = connection.execute(
+                "SELECT label_id FROM document_labels l JOIN labels ON labels.id = l.label_id "
+                "WHERE document_id = ? AND kind = 'collection'",
+                (first,),
+            ).fetchone()[0]
+            connection.execute(
+                "DELETE FROM document_labels WHERE document_id = ? AND label_id != ?",
+                (first, inside),
+            )
+            values = {
+                "d": first,
+                "v": version,
+                "c": inside,
+                "p": parent.id,
+                "marker": MARKER.encode(),
+            }
+            connection.execute(statement, {k: v for k, v in values.items() if f":{k}" in statement})
+        connection.close()
+        return second
+
+    @pytest.mark.parametrize("layout", LAYOUTS)
+    @pytest.mark.parametrize("statement", WRONG_KIND.values(), ids=WRONG_KIND.keys())
+    def test_the_document_is_damaged_and_the_rest_are_written(
+        self, vault: Vault, target: Path, layout: str, statement: str
+    ) -> None:
+        second = self.damage(vault, statement)
+        result = export(vault, target, layout=layout)
+        assert (result.exported, result.damaged, result.problems) == (1, 1, 1)
+        documents = manifest(target)["documents"]
+        damaged = [d for d in documents if d["problem"] is not None]
+        assert [(d["problem"], d["files"], d["file"]) for d in damaged] == [("damaged", [], None)]
+        assert [d["id"] for d in documents if d["problem"] is None] == [second]
+        written = [p.relative_to(target).as_posix() for p in (target / "files").rglob("*")]
+        assert sum(p.endswith(".txt") for p in written) == 1
+        assert all("second" in p or not p.endswith(".txt") for p in written)
+        for name in ("manifest.json", "manifest.csv"):
+            assert MARKER not in (target / name).read_bytes().decode("utf-8-sig")
+        assert not any(MARKER in p for p in written)
+        assert len(csv_rows(target)) == 2
+
+    def test_the_value_is_null_in_the_manifest(self, vault: Vault, target: Path) -> None:
+        self.damage(vault, WRONG_KIND["label name"])
+        export(vault, target, layout=COLLECTION_LAYOUT)
+        (damaged,) = [d for d in manifest(target)["documents"] if d["problem"]]
+        (label,) = damaged["labels"]
+        assert (label["name"], label["path"]) == (None, ["Above", None])
+
+    def test_text_that_is_not_a_time_is_still_kept(self, vault: Vault, target: Path) -> None:
+        # Text of the right kind with the wrong content is shown as it is, as before.
+        self.damage(
+            vault, "UPDATE import_sources SET original_mtime = 'soon' WHERE document_id = :d"
+        )
+        assert export(vault, target).damaged == 0
+
+    def test_every_column_read_is_covered(self) -> None:
+        columns = {
+            re.search(r"SET (\w+) =", statement).group(1)  # type: ignore[union-attr]
+            for statement in WRONG_KIND.values()
+        }
+        read = {
+            "name", "kind", "parent_id", "source", "status", "label_id", "original_filename",
+            "original_path", "folder_segments", "imported_at", "original_mtime", "method",
+            "import_batch_id", "id", "state", "local_only", "created_at", "current_version_id",
+            "origin", "version_no", "mime", "value", "field",
+        }  # fmt: skip
+        # The rest (hashes, sizes, extensions, state_before_trash, trashed_at, document keys) are
+        # covered by TestHandEditedRecords, the trash tests and _records itself.
+        assert columns == read
+
+    def test_the_command_line_counts_it_and_names_nothing(
+        self,
+        vault: Vault,
+        target: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        settings = tmp_path / "settings.toml"
+        settings.write_text(f"[vault]\npath = {json.dumps(str(vault.root))}\n")
+        monkeypatch.setenv("AIVAULT_CONFIG", str(settings))
+        monkeypatch.delenv(cli.TARGET_ENV_VAR, raising=False)
+        self.damage(vault, WRONG_KIND["label name"])
+        for layout in LAYOUTS:
+            out_folder = target / layout
+            assert cli.main(["--to", str(out_folder), "--layout", layout]) == cli.EXIT_PROBLEMS
+            out, err = capsys.readouterr()
+            assert "Documents exported: 1" in out
+            assert "Documents whose original or record is damaged, not written: 1" in out
+            assert "stopped" not in err
+            assert MARKER not in out + err
+            assert PRIVATE_NAME not in out + err

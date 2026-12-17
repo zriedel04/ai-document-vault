@@ -84,7 +84,7 @@ def report(result: ExportResult) -> list[str]:
         lines.append(f"Documents whose original is not in the vault: {result.missing}")
     if result.damaged:
         lines.append(
-            f"Documents whose original does not match its hash or record: {result.damaged}"
+            f"Documents whose original or record is damaged, not written: {result.damaged}"
         )
     if result.unreadable:
         lines.append(

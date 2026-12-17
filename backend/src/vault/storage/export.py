@@ -31,6 +31,13 @@ collide in a folder, compared without regard to case, are numbered in a fixed or
 ``manifest.csv`` is UTF-8 with a byte order mark and neutralises cells that a spreadsheet would
 run as formulas (:func:`neutralise`); its ``labels`` cell is the JSON list of ``manifest.json``,
 which escapes every line break, and ``manifest.json`` holds the exact values.
+
+Every value is read as its column's kind (:func:`_records`): text, or a whole number for
+``INTEGER_COLUMNS``, or NULL. A value of another kind (a BLOB or a number where text belongs, which
+only a hand edit of ``vault.db`` writes) is a damaged record: it is ``null`` in the manifest and
+never shown, and the document it describes (its own row, a version, an import, a label it carries
+or one above that label, a file property of its current version) is damaged like one whose
+original does not match its record: listed, counted, and not written.
 ``backend/README.md`` (section Export) gives every rule.
 
 The export is built in a new folder beside the target and renamed to it only when complete, so a
@@ -58,7 +65,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from vault.db.fields import FILE_PROPERTIES, NAMES
-from vault.db.labels import COLLECTION, REJECTED, label_order, label_path
+from vault.db.labels import COLLECTION, MAX_PATH_LEVELS, REJECTED, label_order, label_path
 from vault.ingest.path_metadata import PENDING_KEY, resolved_title
 from vault.storage.backup import (
     BackupError,
@@ -114,6 +121,10 @@ DEVICES: Final = frozenset(
 # the full-width forms are included because some spreadsheets convert them.
 FORMULA_STARTS: Final = ("=", "+", "-", "@", "\t", "\r", "\uff1d", "\uff0b", "\uff0d", "\uff20")
 
+# The columns the export reads that hold a whole number; every other column it reads holds text
+# (times included, as the app writes them). A value of another kind is damage (``_records``).
+INTEGER_COLUMNS: Final = frozenset({"version_no", "size", "local_only"})
+
 # The columns of manifest.csv: the document's, its current version's, then one import source's.
 # ``files`` is the JSON list of manifest.json (every path the document was written to).
 DOCUMENT_COLUMNS: Final = (
@@ -144,7 +155,7 @@ class ExportError(Exception):
 class ExportResult:
     exported: int  # documents whose original was written
     missing: int  # documents whose original the blob store does not hold
-    damaged: int  # documents whose original or record does not match its hash, not written
+    damaged: int  # documents whose original or record is damaged (see the docstring), not written
     unreadable: int  # documents whose original could not be read, not written
     trash_left_out: int  # documents in the trash, left out (include_trash not set)
     renamed: int  # documents given a numbered name because another took theirs
@@ -383,19 +394,51 @@ def _segments(raw: object) -> tuple[object, list[str]]:
     return raw, []
 
 
+class _Record(dict[str, Any]):
+    """One row as the export reads it, by column name: every value of its column's kind or None.
+    ``damaged`` says that a value was of another kind and is None here instead."""
+
+    def __init__(self, values: dict[str, Any], *, damaged: bool) -> None:
+        super().__init__(values)
+        self.damaged = damaged
+
+
+def _fits(column: str, value: object) -> bool:
+    """Is ``value`` of the kind the export reads ``column`` as (``INTEGER_COLUMNS`` or text)?"""
+    return value is None or type(value) is (int if column in INTEGER_COLUMNS else str)
+
+
+def _records(cursor: sqlite3.Cursor) -> list[_Record]:
+    """Every row of ``cursor``, each value checked against its column's kind (``_fits``). The
+    one place the export reads rows, so no value of the wrong kind reaches a name, a sort or the
+    manifest."""
+    columns = [description[0] for description in cursor.description]
+    found = []
+    for row in cursor.fetchall():
+        fits = [_fits(column, value) for column, value in zip(columns, row, strict=True)]
+        values = {
+            column: value if ok else None
+            for column, value, ok in zip(columns, row, fits, strict=True)
+        }
+        found.append(_Record(values, damaged=not all(fits)))
+    return found
+
+
 @dataclass(frozen=True)
 class _Rows:
-    documents: list[sqlite3.Row]
-    versions: list[sqlite3.Row]
-    sources: list[sqlite3.Row]
-    labels: list[sqlite3.Row]  # every label: id, kind, name, parent_id
-    assignments: list[sqlite3.Row]  # document_id, label_id, source, status
+    documents: list[_Record]
+    versions: list[_Record]
+    sources: list[_Record]
+    labels: list[_Record]  # every label: id, kind, name, parent_id
+    assignments: list[_Record]  # document_id, label_id, source, status
     labels_complete: bool
     # (document_id, version_id): the properties that version's file states, by field name
     file_properties: dict[tuple[str, str], dict[str, object]]
+    # (document_id, version_id): versions with a file property row that is damaged
+    damaged_properties: frozenset[tuple[str, str]] = frozenset()
 
 
-def _read_labels(connection: sqlite3.Connection) -> tuple[list[Any], list[Any], bool]:
+def _read_labels(connection: sqlite3.Connection) -> tuple[list[_Record], list[_Record], bool]:
     """Every label and assignment, and whether they are complete: a database the app has not
     migrated to labels yet has none, and one whose imports the app has not labelled yet (the
     marker of migration 0006, ``PENDING_KEY``) has only those of later imports."""
@@ -404,37 +447,41 @@ def _read_labels(connection: sqlite3.Connection) -> tuple[list[Any], list[Any], 
     }
     if not {"labels", "document_labels", "app_meta"} <= tables:
         return [], [], False
-    labels = connection.execute("SELECT id, kind, name, parent_id FROM labels").fetchall()
-    assignments = connection.execute(
-        "SELECT document_id, label_id, source, status FROM document_labels"
-    ).fetchall()
+    labels = _records(connection.execute("SELECT id, kind, name, parent_id FROM labels"))
+    assignments = _records(
+        connection.execute("SELECT document_id, label_id, source, status FROM document_labels")
+    )
     pending = connection.execute("SELECT 1 FROM app_meta WHERE key = ?", (PENDING_KEY,)).fetchone()
     return labels, assignments, pending is None
 
 
 def _read_file_properties(
     connection: sqlite3.Connection,
-) -> dict[tuple[str, str], dict[str, object]]:
+) -> tuple[dict[tuple[str, str], dict[str, object]], frozenset[tuple[str, str]]]:
     """The properties each version's file states about itself (``document_fields``, source
     ``file_properties``, written by the metadata stage), by document and version, then by field
-    name (only the names of ``vault.db.fields.NAMES``). A database the app has not migrated to
-    fields yet has none."""
+    name (only the names of ``vault.db.fields.NAMES``), and the versions with a damaged row. A
+    database the app has not migrated to fields yet has none."""
     tables = {
         row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
     if "document_fields" not in tables:
-        return {}
-    rows = connection.execute(
-        "SELECT document_id, version_id, field, value FROM document_fields WHERE source = ?",
-        (FILE_PROPERTIES,),
-    ).fetchall()
+        return {}, frozenset()
+    rows = _records(
+        connection.execute(
+            "SELECT document_id, version_id, field, value FROM document_fields WHERE source = ?",
+            (FILE_PROPERTIES,),
+        )
+    )
     found: dict[tuple[str, str], dict[str, object]] = {}
+    damaged: set[tuple[str, str]] = set()
     for row in rows:
-        if row["field"] in NAMES:
-            found.setdefault((row["document_id"], row["version_id"]), {})[row["field"]] = row[
-                "value"
-            ]
-    return found
+        key = (row["document_id"], row["version_id"])
+        if row.damaged:
+            damaged.add(key)
+        elif row["field"] in NAMES:
+            found.setdefault(key, {})[row["field"]] = row["value"]
+    return found, frozenset(damaged)
 
 
 def _read_database(db: Path) -> _Rows:
@@ -446,34 +493,48 @@ def _read_database(db: Path) -> _Rows:
     try:
         connection = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, isolation_level=None)
         try:
-            connection.row_factory = sqlite3.Row
             connection.execute("BEGIN")
-            documents = connection.execute(
-                "SELECT id, current_version_id, state, state_before_trash, local_only, "
-                "created_at, trashed_at FROM documents ORDER BY created_at, id"
-            ).fetchall()
-            versions = connection.execute(
-                "SELECT v.id, v.document_id, v.version_no, v.origin, v.created_at, "
-                "v.blob_sha256, b.size, b.ext, b.mime FROM document_versions v "
-                "LEFT JOIN blobs b ON b.sha256 = v.blob_sha256 ORDER BY v.document_id, v.version_no"
-            ).fetchall()
-            sources = connection.execute(
-                "SELECT id, document_id, original_filename, original_path, folder_segments, "
-                "original_mtime, imported_at, method, import_batch_id FROM import_sources "
-                "ORDER BY document_id, imported_at, id"
-            ).fetchall()
+            documents = _records(
+                connection.execute(
+                    "SELECT id, current_version_id, state, state_before_trash, local_only, "
+                    "created_at, trashed_at FROM documents ORDER BY created_at, id"
+                )
+            )
+            versions = _records(
+                connection.execute(
+                    "SELECT v.id, v.document_id, v.version_no, v.origin, v.created_at, "
+                    "v.blob_sha256, b.size, b.ext, b.mime FROM document_versions v LEFT JOIN "
+                    "blobs b ON b.sha256 = v.blob_sha256 ORDER BY v.document_id, v.version_no"
+                )
+            )
+            sources = _records(
+                connection.execute(
+                    "SELECT id, document_id, original_filename, original_path, folder_segments, "
+                    "original_mtime, imported_at, method, import_batch_id FROM import_sources "
+                    "ORDER BY document_id, imported_at, id"
+                )
+            )
             labels, assignments, complete = _read_labels(connection)
-            file_properties = _read_file_properties(connection)
+            file_properties, damaged_properties = _read_file_properties(connection)
             connection.execute("COMMIT")
         finally:
             connection.close()
     except sqlite3.Error:
         msg = "SQLite could not read the vault database; nothing was exported"
         raise ExportError(msg) from None
-    return _Rows(documents, versions, sources, labels, assignments, complete, file_properties)
+    return _Rows(
+        documents,
+        versions,
+        sources,
+        labels,
+        assignments,
+        complete,
+        file_properties,
+        damaged_properties,
+    )
 
 
-def _version_entry(row: sqlite3.Row) -> dict[str, Any]:
+def _version_entry(row: _Record) -> dict[str, Any]:
     return {
         "id": row["id"],
         "version_no": row["version_no"],
@@ -486,7 +547,7 @@ def _version_entry(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _source_entry(row: sqlite3.Row) -> dict[str, Any]:
+def _source_entry(row: _Record) -> dict[str, Any]:
     shown, _ = _segments(row["folder_segments"])
     return {
         "id": row["id"],
@@ -524,6 +585,24 @@ def _label_entries(rows: _Rows) -> dict[str, list[dict[str, Any]]]:
     return of
 
 
+def _damaged_labels(rows: _Rows) -> set[str]:
+    """The labels whose own row, or the row of a label above them, is damaged: a document that
+    carries one has a damaged record (its manifest entry shows the whole path). The walk up stops
+    where ``label_path`` stops."""
+    known = {row["id"]: row for row in rows.labels if row["id"] is not None}
+    damaged: set[str] = set()
+    for label_id in known:
+        current: str | None = label_id
+        for _ in range(MAX_PATH_LEVELS):
+            if current is None or current not in known:
+                break
+            if known[current].damaged:
+                damaged.add(label_id)
+                break
+            current = known[current]["parent_id"]
+    return damaged
+
+
 def _collections_of(rows: _Rows) -> dict[str, list[tuple[str, list[str]]]]:
     """Each document's collections, as ``(label id, path)``, in the library's order: the
     ``collection`` labels it carries by an assignment that was not rejected (the library's rule),
@@ -546,25 +625,21 @@ def _collections_of(rows: _Rows) -> dict[str, list[tuple[str, list[str]]]]:
     }
 
 
-def _title_entry(sources: list[sqlite3.Row], from_file: object) -> dict[str, str] | None:
+def _title_entry(sources: list[_Record], from_file: object) -> dict[str, str] | None:
     """The title the library shows: the current version's own title, else the first import's
     file name (``resolved_title``)."""
     resolved = resolved_title(sources[0]["original_filename"] if sources else None, from_file)
     return None if resolved is None else {"value": resolved[0], "source": resolved[1]}
 
 
-def _properties_entry(stated: dict[str, object]) -> dict[str, str | None]:
+def _properties_entry(stated: dict[str, object]) -> dict[str, object]:
     """The current version's file properties, every name of ``NAMES``: the stored text exactly, or
-    None when the file states none (or the database holds something that is not text, which only a
-    hand edit writes)."""
-    return {name: _text_or_none(stated.get(name)) for name in NAMES}
+    None when the file states none (a value that is not text makes the document damaged instead,
+    ``_records``)."""
+    return {name: stated.get(name) for name in NAMES}
 
 
-def _text_or_none(value: object) -> str | None:
-    return value if type(value) is str else None
-
-
-def _blob_ok(version: sqlite3.Row) -> bool:
+def _blob_ok(version: _Record) -> bool:
     """The record is checked again as it is read back, as the backup checks it."""
     sha256, extension, size = version["blob_sha256"], version["ext"], version["size"]
     return (
@@ -684,18 +759,45 @@ def _placements(
     return [_Placement(top, path, exact=True, collection_id=label) for label, path in collections]
 
 
+def _record_damaged(
+    document: _Record,
+    own: list[_Record],
+    assignments: list[_Record],
+    damaged_labels: set[str],
+    damaged_properties: frozenset[tuple[str, str]],
+) -> bool:
+    """Does the document's manifest entry rest on a damaged row (``_records``): its own, a
+    version's or an import's (``own``), a label assignment's or a label's on the path of one it
+    carries, or a file property of its current version?"""
+    return (
+        document.damaged
+        or any(row.damaged for row in own)
+        or any(row.damaged or row["label_id"] in damaged_labels for row in assignments)
+        or (document["id"], document["current_version_id"]) in damaged_properties
+    )
+
+
 def _export_documents(
     layout: _Layout, store: BlobStore, rows: _Rows, *, trash: bool, kind: str
 ) -> tuple[list[dict[str, Any]], _Counts]:
     documents, versions, sources = rows.documents, rows.versions, rows.sources
     labels_of = _label_entries(rows)
+    labels_of.pop(None, None)  # type: ignore[call-overload]
     collections_of = _collections_of(rows)
-    by_document: dict[str, list[sqlite3.Row]] = {}
+    damaged_labels = _damaged_labels(rows)
+    # A row whose own key is damaged (None) belongs to no document, like a row a hand edit
+    # orphaned; a document whose id is damaged gets none of them.
+    by_document: dict[str, list[_Record]] = {}
     for version in versions:
         by_document.setdefault(version["document_id"], []).append(version)
-    sources_of: dict[str, list[sqlite3.Row]] = {}
+    sources_of: dict[str, list[_Record]] = {}
     for source in sources:
         sources_of.setdefault(source["document_id"], []).append(source)
+    assignments_of: dict[str, list[_Record]] = {}
+    for assignment in rows.assignments:
+        assignments_of.setdefault(assignment["document_id"], []).append(assignment)
+    for joined in (by_document, sources_of, assignments_of):
+        joined.pop(None, None)  # type: ignore[call-overload]
     counts = _Counts()
     entries: list[dict[str, Any]] = []
     for document in documents:
@@ -707,7 +809,17 @@ def _export_documents(
         current = next((v for v in own_versions if v["id"] == document["current_version_id"]), None)
         files: list[dict[str, Any]] = []
         problem = None
-        if current is None or not _blob_ok(current):
+        if (
+            _record_damaged(
+                document,
+                [*own_versions, *own_sources],
+                assignments_of.get(document["id"], []),
+                damaged_labels,
+                rows.damaged_properties,
+            )
+            or current is None
+            or not _blob_ok(current)
+        ):
             problem = "damaged"
         else:
             try:
