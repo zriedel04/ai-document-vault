@@ -8,25 +8,25 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "alembic>=1.14",
-    "anthropic>=2.20.0",
+    "anthropic>=2.24.0",
     "anyio>=4.6",
-    "fastapi>=0.168.0",
+    "fastapi>=0.168.4",
     "httpx2>=2.18.1",
-    "markdown-it-py>=4.3.0",
+    "markdown-it-py>=4.4.0",
     "pydantic-settings>=2.16.4",
-    "pypdfium2>=5.14",
+    "pypdfium2>=5.16.0",
     "python-docx>=1.2",
     "sqlalchemy>=2.1.10",
     "sqlite-vec>=0.1.9",
-    "uvicorn>=0.56.0",
+    "uvicorn>=0.58.0",
 ]
 
 [dependency-groups]
 dev = [
-    "mypy>=1.13",
+    "mypy>=2.5.0",
     "pytest>=8.3",
     "pytest-cov>=6.0",
-    "ruff>=0.17.7",
+    "ruff>=0.17.8",
     # The eval format and the retrieval scores, shared with the spike scripts (python -m vault.eval).
     "vault-spikes",
 ]
